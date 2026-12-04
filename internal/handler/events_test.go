@@ -150,7 +150,7 @@ func TestIngestOverlappingPoliciesShareBudget(t *testing.T) {
 				BudgetRef: "shared-budget",
 				RateRef:   "r-group",
 				Subjects:  []api.Subject{{Kind: api.SubjectKindGroup, Name: "team"}},
-				Overage:   &api.OverageConfig{Type: "soft"},
+				Overage:   &api.OverageSpec{},
 			}}, []api.RateItem{{Resource: resource, Costs: map[string]int64{"input_tokens": 3}}}),
 		},
 		// The user policy's charge inserts and decrements; the group

@@ -265,7 +265,7 @@ func TestRecomputeFlags_KeepsDenyFromOtherBudget(t *testing.T) {
 	// Two budgets write alice's flag. Renewing budget-1 must not lift the
 	// deny driven by budget-2: the fold is over every matching budget's
 	// current balance, not just the renewed one.
-	soft := &api.OverageConfig{Type: "soft"}
+	soft := &api.OverageSpec{}
 	policies := []api.BudgetPolicyResource{
 		{
 			Metadata: api.Metadata{ID: "p1", TenantID: tenantID},

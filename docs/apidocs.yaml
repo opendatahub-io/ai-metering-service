@@ -469,8 +469,7 @@ paths:
                   subjects:
                     - kind: tenant
                       name: acme-corp
-                  overage:
-                    type: soft
+                  overage: {}
       responses:
         "201":
           description: Created
@@ -590,7 +589,7 @@ paths:
             type: string
           description: |
             Comma-separated dimensions to group by: `model`, `provider`,
-            `user`, `group`, `org`, `budget`. Omit for flat totals.
+            `user`, `group`, `org`, `budget`, `rate`. Omit for flat totals.
 
             Any resource key the events carry can be grouped by (the
             resource is stored as open-ended JSONB) — not just the listed
@@ -613,6 +612,12 @@ paths:
             partition. Events that resolved no charges (no policy matched,
             or no rate item covered the resource) appear in an empty
             `budget` group — the unmetered-traffic view.
+
+            `rate` groups by the rate table that priced each charge —
+            splits spend into normal-rate vs overage-rate buckets. Like
+            `budget`, this is a per-charge dimension: an event charged to
+            two budgets with different rates appears in both groups.
+            Events with no charges group under the empty string.
         - name: granularity
           in: query
           required: false
@@ -797,9 +802,9 @@ paths:
           schema:
             type: string
           description: |
-            Comma-separated dimensions; `model`, `provider`, and `budget`
-            only — the identity dimensions (`user`, `group`, `org`) are
-            rejected.
+            Comma-separated dimensions; `model`, `provider`, `budget`,
+            and `rate` only — the identity dimensions (`user`, `group`,
+            `org`) are rejected.
         - name: granularity
           in: query
           required: false
@@ -841,21 +846,6 @@ paths:
             type: string
             enum: [asc, desc]
           description: Sort direction for `order_by`; default `desc`. Requires `order_by`.
-        - name: percentiles
-          in: query
-          required: false
-          schema:
-            type: string
-          description: |
-            Comma-separated percentiles of the per-request `bu_cost`
-            distribution to include in each bucket/group, from the closed
-            set `p50`, `p90`, `p95`, `p99` (e.g. `percentiles=p50,p95`).
-            Composes with `group_by` and `granularity` — each bucket or
-            group gets its own distribution; the flat query returns one
-            over the whole window. With `group_by=budget` the distribution
-            is of per-request charges to that budget. Small buckets make
-            noisy percentiles: a p95 over a handful of requests is an
-            order statistic, not a distribution.
         - name: percentiles
           in: query
           required: false
@@ -1000,6 +990,10 @@ paths:
 
         The event carries facts, never prices — pricing happens here, so
         rate changes apply to the next event without any payload change.
+        When a budget is exhausted and its policy specifies an overage
+        `rate_ref`, subsequent events are priced with the overage rate
+        automatically; the per-charge `rate_ref` records which rate was
+        used.
       operationId: ingestEvent
       requestBody:
         required: true
@@ -1376,22 +1370,25 @@ components:
           type: string
           description: Identity of the subject (user, group, organization, or tenant name).
 
-    OverageConfig:
+    OverageSpec:
       type: object
-      required: [type]
+      description: |
+        Presence of overage on the policy means soft enforcement: continue
+        charging the budget past the limit (optionally at a different rate)
+        and admit requests with the over-budget signal. Absent means hard
+        enforcement — 429 when the budget is exceeded.
       properties:
-        type:
-          type: string
-          enum: [soft]
-          description: |
-            Only `soft` overage is supported: continue charging the budget
-            past the limit (optionally at a different rate) and admit
-            requests with the over-budget signal. Absent `overage` on the
-            policy means hard enforcement — 429 when the budget is
-            exceeded.
         rate_ref:
           type: string
-          description: Optional rate table applied while in overage.
+          description: |
+            Optional rate table applied while in overage. When the
+            budget's balance reaches zero, subsequent events are priced
+            with this rate instead of the policy's normal `rate_ref` —
+            the switch is automatic and recorded per charge row
+            (`rate_ref` in the ledger), so usage queries can distinguish
+            normal-rate from overage-rate spend. Must resolve within the
+            tenant. When absent, the normal rate continues to apply in
+            overage.
 
     BudgetUtilization:
       type: object
@@ -1496,7 +1493,7 @@ components:
             separate policies for per-subject customization.
         overage:
           allOf:
-            - $ref: "#/components/schemas/OverageConfig"
+            - $ref: "#/components/schemas/OverageSpec"
           description: Overage behavior when the budget is exhausted. Absent means hard enforcement.
         deduct_overage:
           type: boolean
@@ -1586,6 +1583,19 @@ components:
           type: integer
           format: int64
           description: Total BU charged in this bucket/group.
+        bu_cost_breakdown:
+          type: object
+          additionalProperties:
+            type: integer
+            format: int64
+          description: |
+            The bucket's spend decomposed per cost dimension — the
+            per-dimension partials frozen at each event's charge time,
+            summed over the bucket (e.g.
+            `{"input_tokens": 3000, "output_tokens": 2400}`). The
+            composition of `bu_cost`: exact across rate changes, unlike a
+            client-side `rate × usage` recomputation. Absent when nothing
+            in the bucket was charged.
         percentiles:
           type: object
           additionalProperties:

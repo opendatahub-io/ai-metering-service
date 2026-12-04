@@ -33,13 +33,12 @@ func TestMostRestrictive(t *testing.T) {
 
 func TestOverageState(t *testing.T) {
 	cases := []struct {
-		overage *api.OverageConfig
+		overage *api.OverageSpec
 		want    State
 	}{
 		{nil, StateDeny},
-		{&api.OverageConfig{Type: "soft"}, StateOver},
-		{&api.OverageConfig{Type: "group"}, StateDeny}, // fallback levels: non-goal, defense-in-depth
-		{&api.OverageConfig{Type: "bogus"}, StateDeny}, // invalid rows: fail closed
+		{&api.OverageSpec{}, StateOver},
+		{&api.OverageSpec{RateRef: "some-rate"}, StateOver},
 	}
 	for _, c := range cases {
 		if got := OverageState(c.overage); got != c.want {
@@ -51,13 +50,13 @@ func TestOverageState(t *testing.T) {
 func TestStateForBalance(t *testing.T) {
 	cases := []struct {
 		balance int64
-		overage *api.OverageConfig
+		overage *api.OverageSpec
 		want    State
 	}{
 		{100, nil, StateAllow},
 		{0, nil, StateAllow}, // a balance exactly on zero is still allowed
 		{-1, nil, StateDeny},
-		{-1000, &api.OverageConfig{Type: "soft"}, StateOver},
+		{-1000, &api.OverageSpec{}, StateOver},
 	}
 	for _, c := range cases {
 		if got := StateForBalance(c.balance, c.overage); got != c.want {

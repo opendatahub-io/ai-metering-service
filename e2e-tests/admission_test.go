@@ -325,7 +325,7 @@ func TestAdmission_BalanceAndFlags(t *testing.T) {
 }
 
 func TestAdmission_SoftOverage(t *testing.T) {
-	at := newAdmissionTest(t, "admission-soft", budgetSpec{limit: 100, overage: map[string]any{"type": "soft"}})
+	at := newAdmissionTest(t, "admission-soft", budgetSpec{limit: 100, overage: map[string]any{}})
 
 	// Cost 600 against a 100 budget: balance -500, soft overage, not deny.
 	at.ingest(t, "evt-soft-001", 200)
@@ -339,7 +339,7 @@ func TestAdmission_MultiBudgetFold(t *testing.T) {
 	// must fold to the hard budget's deny, not the soft budget's over.
 	at := newAdmissionTest(t, "admission-fold",
 		budgetSpec{limit: 100}, // hard
-		budgetSpec{limit: 100, overage: map[string]any{"type": "soft"}}, // soft
+		budgetSpec{limit: 100, overage: map[string]any{}}, // soft
 	)
 
 	// Cost 1200 against two 100-limit budgets: both go to -1100.
@@ -359,7 +359,7 @@ func TestAdmission_FoldPartialExhaustion(t *testing.T) {
 	// Once the hard budget also exhausts: the fold is deny.
 	at := newAdmissionTest(t, "admission-fold-partial",
 		budgetSpec{limit: 10000}, // hard
-		budgetSpec{limit: 100, overage: map[string]any{"type": "soft"}}, // soft
+		budgetSpec{limit: 100, overage: map[string]any{}}, // soft
 	)
 
 	// Cost 600: hard 10000-600=9400 (allow), soft 100-600=-500 (over) → over.

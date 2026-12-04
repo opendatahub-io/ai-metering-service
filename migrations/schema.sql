@@ -100,12 +100,17 @@ CREATE TABLE usage (
     UNIQUE (tenant_id, event_id)
 );
 
--- Per-charge facts, one row per budget charged per event.
+-- Per-charge facts, one row per budget charged per event. bu_cost is the
+-- folded total; bu_cost_breakdown keeps the per-dimension partials
+-- ({"input_tokens": 600, "output_tokens": 2400}) frozen at charge time —
+-- the composition of the cost, exact across later rate changes.
 CREATE TABLE usage_charges (
-    id         BIGSERIAL PRIMARY KEY,
-    usage_id   BIGINT NOT NULL REFERENCES usage(id) ON DELETE CASCADE,
-    budget_ref TEXT NOT NULL,
-    bu_cost    BIGINT NOT NULL,
+    id                 BIGSERIAL PRIMARY KEY,
+    usage_id           BIGINT NOT NULL REFERENCES usage(id) ON DELETE CASCADE,
+    budget_ref         TEXT NOT NULL,
+    rate_ref           TEXT NOT NULL DEFAULT '',
+    bu_cost            BIGINT NOT NULL,
+    bu_cost_breakdown  JSONB NOT NULL DEFAULT '{}',
     UNIQUE (usage_id, budget_ref)
 );
 
@@ -115,12 +120,16 @@ CREATE INDEX idx_usage_identity ON usage USING GIN (identity);
 
 -- Aggregate function: merges JSONB objects by summing numeric values per key.
 -- Used by the usage query to aggregate dynamic usage maps across rows.
+-- The iteration is over the keys of state || val (the union) so keys
+-- dropped from later rows survive, but each side's value is read from its
+-- own object — reading the union's value would double-count any key
+-- present in state and absent from val.
 CREATE OR REPLACE FUNCTION jsonb_sum_sfunc(state jsonb, val jsonb) RETURNS jsonb AS $$
   SELECT CASE
     WHEN state IS NULL THEN val
     WHEN val IS NULL THEN state
     ELSE (
-      SELECT jsonb_object_agg(key, COALESCE((state->>key)::bigint, 0) + COALESCE(value::bigint, 0))
+      SELECT jsonb_object_agg(key, COALESCE((state->>key)::bigint, 0) + COALESCE((val->>key)::bigint, 0))
       FROM jsonb_each_text(state || val)
     )
   END;
@@ -136,3 +145,11 @@ CREATE AGGREGATE jsonb_sum_agg(jsonb) (
 -- manually, so new columns also appear here as idempotent ALTERs): event
 -- attributes, query-only dimensions carried alongside the usage facts.
 ALTER TABLE usage ADD COLUMN IF NOT EXISTS attributes JSONB NOT NULL DEFAULT '{}';
+
+-- Incremental migration for existing deployments: per-dimension cost
+-- partials frozen at charge time (bu_cost is the sum of these values).
+ALTER TABLE usage_charges ADD COLUMN IF NOT EXISTS bu_cost_breakdown JSONB NOT NULL DEFAULT '{}';
+
+-- Incremental migration: which rate table priced each charge — the normal
+-- rate or the overage rate, so the switch is visible per charge row.
+ALTER TABLE usage_charges ADD COLUMN IF NOT EXISTS rate_ref TEXT NOT NULL DEFAULT '';

@@ -76,11 +76,9 @@ func (h *BudgetPoliciesHandler) Update(c *gin.Context) {
 }
 
 // validate enforces the ADR's policy-creation rules: budget_ref and rate_ref
-// must resolve within the tenant, and only soft overage is supported —
-// fallback levels (group, organization, tenant) are a non-goal for the
-// initial implementation. An overage rate_ref, when present, must also
-// resolve. selfID is the policy's own id on update (empty on create) and is
-// excluded from the conflicting-rate check so a policy never conflicts with
+// must resolve within the tenant, and an overage rate_ref, when present, must
+// also resolve. selfID is the policy's own id on update (empty on create) and
+// is excluded from the conflicting-rate check so a policy never conflicts with
 // itself.
 func (h *BudgetPoliciesHandler) validate(ctx context.Context, tenantID, selfID string, policy *api.BudgetPolicy) *api.Error {
 	if len(policy.Subjects) == 0 {
@@ -103,16 +101,10 @@ func (h *BudgetPoliciesHandler) validate(ctx context.Context, tenantID, selfID s
 		return api.NewError(api.ErrInvalidBudgetPolicy,
 			fmt.Sprintf("rate_ref %q does not resolve to an existing rate", policy.RateRef))
 	}
-	if policy.Overage != nil {
-		if policy.Overage.Type != "soft" {
+	if policy.Overage != nil && policy.Overage.RateRef != "" {
+		if _, err := h.store.GetRate(ctx, tenantID, policy.Overage.RateRef); err != nil {
 			return api.NewError(api.ErrInvalidBudgetPolicy,
-				fmt.Sprintf("overage type %q is not supported; only \"soft\" is supported", policy.Overage.Type))
-		}
-		if policy.Overage.RateRef != "" {
-			if _, err := h.store.GetRate(ctx, tenantID, policy.Overage.RateRef); err != nil {
-				return api.NewError(api.ErrInvalidBudgetPolicy,
-					fmt.Sprintf("overage rate_ref %q does not resolve to an existing rate", policy.Overage.RateRef))
-			}
+				fmt.Sprintf("overage rate_ref %q does not resolve to an existing rate", policy.Overage.RateRef))
 		}
 	}
 	if err := h.conflictingRate(ctx, tenantID, selfID, policy); err != nil {

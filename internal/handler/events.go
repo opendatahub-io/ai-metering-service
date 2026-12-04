@@ -114,7 +114,7 @@ func (h *EventsHandler) Ingest(c *gin.Context) {
 		metrics.EventLag.WithLabelValues(tenantID).Observe(time.Since(event.Time).Seconds())
 	}
 
-	charges, err := accounting.ResolveCharges(c.Request.Context(), h.store, tenantID, &event)
+	charges, err := accounting.ResolveCharges(c.Request.Context(), h.store, h.kvStore, tenantID, &event)
 	if err != nil {
 		log.Printf("resolve charges for event %s: %v", event.ID, err)
 		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotResolveCharges, "failed to resolve charges"))
@@ -180,8 +180,10 @@ func (h *EventsHandler) settleUsage(ctx context.Context, tenantID string, event 
 	usageCharges := make([]api.UsageCharge, len(charges))
 	for i, charge := range charges {
 		usageCharges[i] = api.UsageCharge{
-			BudgetRef: charge.Policy.Spec.BudgetRef,
-			BUCost:    charge.BUCost,
+			BudgetRef:       charge.Policy.Spec.BudgetRef,
+			RateRef:         charge.RateRef,
+			BUCost:          charge.BUCost,
+			BUCostBreakdown: charge.Breakdown,
 		}
 	}
 

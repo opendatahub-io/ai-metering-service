@@ -65,6 +65,13 @@ type UsageBucket struct {
 	Requests   int64             `json:"requests"`
 	Usage      map[string]int64  `json:"usage"`
 	BUCost     int64             `json:"bu_cost"`
+	// BUCostBreakdown is the bucket's spend decomposed per cost dimension
+	// ({"input_tokens": 3000, "output_tokens": 2400}) — the per-dimension
+	// partials frozen at each event's charge time, summed over the bucket.
+	// The composition of bu_cost: exact across rate changes, unlike a
+	// client-side rate × usage recomputation. Absent when nothing in the
+	// bucket was charged.
+	BUCostBreakdown map[string]int64 `json:"bu_cost_breakdown,omitempty"`
 	// Percentiles of the per-request bu_cost distribution within this
 	// bucket/group ({"p50": 20, "p95": 120}), present only when the query
 	// asked for them. Computed from the same per-request values the

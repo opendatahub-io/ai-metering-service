@@ -118,7 +118,7 @@ func TestAdmissionCrate_MatchesServiceFlags(t *testing.T) {
 }
 
 func TestAdmissionCrate_SoftOverage(t *testing.T) {
-	at := newAdmissionTest(t, "crate-soft", budgetSpec{limit: 100, overage: map[string]any{"type": "soft"}})
+	at := newAdmissionTest(t, "crate-soft", budgetSpec{limit: 100, overage: map[string]any{}})
 
 	at.ingest(t, "evt-crate-soft-001", 200) // cost 600 → balance -500
 	at.expectFlag(t, "over")
@@ -130,7 +130,7 @@ func TestAdmissionCrate_MultiBudgetFold(t *testing.T) {
 	// the crate's read-time fold must agree — hard deny beats soft over.
 	at := newAdmissionTest(t, "crate-fold",
 		budgetSpec{limit: 100},
-		budgetSpec{limit: 100, overage: map[string]any{"type": "soft"}},
+		budgetSpec{limit: 100, overage: map[string]any{}},
 	)
 
 	at.ingest(t, "evt-crate-fold-001", 400) // cost 1200: both balances -1100

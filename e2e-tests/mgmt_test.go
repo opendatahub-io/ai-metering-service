@@ -508,9 +508,7 @@ func TestBudgetPolicies_SoftOverage(t *testing.T) {
 		"subjects": []map[string]string{
 			{"kind": "user", "name": "charlie"},
 		},
-		"overage": map[string]any{
-			"type": "soft",
-		},
+		"overage": map[string]any{},
 	}
 
 	resp = doRequest(t, "POST", "/api/v1/budget_policies", policy)
@@ -524,9 +522,8 @@ func TestBudgetPolicies_SoftOverage(t *testing.T) {
 	var fetched map[string]any
 	json.Unmarshal(readBody(t, resp), &fetched)
 	spec := fetched["spec"].(map[string]any)
-	overage := spec["overage"].(map[string]any)
-	if overage["type"] != "soft" {
-		t.Fatalf("expected overage type 'soft', got %v", overage["type"])
+	if spec["overage"] == nil {
+		t.Fatal("expected overage to be present")
 	}
 	if spec["deduct_overage"] != true {
 		t.Fatal("expected deduct_overage to be true")

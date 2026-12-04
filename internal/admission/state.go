@@ -32,25 +32,21 @@ func MostRestrictive(a, b State) State {
 // written when its budget's balance goes negative. No overage configured
 // means hard enforcement (deny). Soft overage keeps admitting with the
 // over-budget signal (over). Fallback overage levels (group, organization,
-// tenant) are a non-goal per the ADR — policy creation rejects them — so any
-// other type reaching this point is an invalid or pre-validation row; deny
-// is the defense-in-depth answer, since leaving the flag absent would read
-// as "no budget applies" and fail open.
-func OverageState(overage *api.OverageConfig) State {
+// present — its presence on the policy means soft overage; absence means
+// hard enforcement. A nil overage denies; a non-nil overage admits with
+// the over-budget signal.
+func OverageState(overage *api.OverageSpec) State {
 	if overage == nil {
 		return StateDeny
 	}
-	if overage.Type == "soft" {
-		return StateOver
-	}
-	return StateDeny
+	return StateOver
 }
 
 // StateForBalance derives the state a policy contributes for its budget's
 // current balance: a non-negative balance allows; a negative balance is
 // overage — hard enforcement denies, soft overage keeps admitting with the
 // over-budget signal.
-func StateForBalance(balance int64, overage *api.OverageConfig) State {
+func StateForBalance(balance int64, overage *api.OverageSpec) State {
 	if balance >= 0 {
 		return StateAllow
 	}
