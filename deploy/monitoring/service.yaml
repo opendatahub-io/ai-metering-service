@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: ai-metering-service
+  labels:
+    app.kubernetes.io/name: ai-metering-service
+spec:
+  selector:
+    app.kubernetes.io/name: ai-metering-service
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080

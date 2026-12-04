@@ -92,6 +92,7 @@ The `/my` namespace binds the subject to the caller's forwarded identity — `us
 ## Metrics
 
 The service exposes Prometheus metrics on `GET /metrics` (no tenant scope — scraped directly, never proxied through Praxis).
+The ODH ServiceMonitor and its target Service are in [`deploy/monitoring`](deploy/monitoring/README.md); the module operator needs to include them with the application deployment.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
