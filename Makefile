@@ -6,9 +6,9 @@ fmt:
 	gofmt -w .
 	cargo fmt --manifest-path metering-admission/Cargo.toml
 
-# Unit tests
+# Unit and handler tests. The live-stack e2e package has its own target.
 test:
-	go test ./...
+	go test ./cmd/... ./internal/...
 
 # Rust admission crate: unit tests (key vectors against the Go
 # implementation, fold semantics, CLI harness compile)
