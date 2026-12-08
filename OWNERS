@@ -1,12 +1,12 @@
 approvers:
-  - jland-redhat
   - ishitasequeira
-  - yu-teo
+  - jland-redhat
   - mariusdanciu
   - rpancham
+  - yu-teo
 reviewers:
-  - jland-redhat
   - ishitasequeira
-  - yu-teo
+  - jland-redhat
   - mariusdanciu
   - rpancham
+  - yu-teo
