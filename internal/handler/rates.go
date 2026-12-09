@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 
@@ -83,6 +84,11 @@ func (h *RatesHandler) Update(c *gin.Context) {
 
 func (h *RatesHandler) Delete(c *gin.Context) {
 	if err := h.store.DeleteRate(c.Request.Context(), getTenantID(c), c.Param("id")); err != nil {
+		if errors.Is(err, store.ErrInUse) {
+			c.JSON(http.StatusConflict, api.NewError(api.ErrCannotDeleteRate,
+				"rate is referenced by a budget policy; update or delete the policy first"))
+			return
+		}
 		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteRate, "failed to delete rate"))
 		return
 	}

@@ -80,6 +80,14 @@ func (k *budgetKV) DeleteKey(ctx context.Context, tenantID, key string) error {
 	return nil
 }
 
+func (k *budgetKV) GetKey(ctx context.Context, tenantID, key string) (string, error) {
+	value, ok := k.keys[key]
+	if !ok {
+		return "", store.ErrKeyNotFound
+	}
+	return value, nil
+}
+
 func budgetRouter(bs *budgetStore, kv *budgetKV) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -190,6 +198,20 @@ func TestBudgetCreate_InvalidPeriod(t *testing.T) {
 
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+}
+
+func TestBudgetDeleteRefusesWhileReferenced(t *testing.T) {
+	bs := &budgetStore{deleteErr: store.ErrInUse}
+	router := budgetRouter(bs, &budgetKV{keys: map[string]string{}})
+
+	req := httptest.NewRequest(http.MethodDelete, "/budgets/b1", nil)
+	req.Header.Set("X-Tenant", "acme-corp")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusConflict)
 	}
 }
 

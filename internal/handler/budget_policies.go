@@ -7,16 +7,18 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/opendatahub-io/ai-metering-service/internal/api"
+	"github.com/opendatahub-io/ai-metering-service/internal/balance"
 	"github.com/opendatahub-io/ai-metering-service/internal/store"
 	"github.com/opendatahub-io/ai-metering-service/internal/utils"
 )
 
 type BudgetPoliciesHandler struct {
-	store store.Store
+	store   store.Store
+	kvStore store.KeyStore
 }
 
-func NewBudgetPoliciesHandler(s store.Store) *BudgetPoliciesHandler {
-	return &BudgetPoliciesHandler{store: s}
+func NewBudgetPoliciesHandler(s store.Store, kv store.KeyStore) *BudgetPoliciesHandler {
+	return &BudgetPoliciesHandler{store: s, kvStore: kv}
 }
 
 func (h *BudgetPoliciesHandler) List(c *gin.Context) {
@@ -63,14 +65,35 @@ func (h *BudgetPoliciesHandler) Update(c *gin.Context) {
 		return
 	}
 	tenantID := getTenantID(c)
-	if err := h.validate(c.Request.Context(), tenantID, c.Param("id"), &policy); err != nil {
+	id := c.Param("id")
+	previous, err := h.store.GetBudgetPolicy(c.Request.Context(), tenantID, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, api.NewError(api.ErrCannotGetBudgetPolicy, "budget policy not found"))
+		return
+	}
+	if err := h.validate(c.Request.Context(), tenantID, id, &policy); err != nil {
 		c.JSON(http.StatusBadRequest, err)
 		return
 	}
-	res, err := h.store.UpdateBudgetPolicy(c.Request.Context(), tenantID, c.Param("id"), &policy, getActor(c))
+	res, err := h.store.UpdateBudgetPolicy(c.Request.Context(), tenantID, id, &policy, getActor(c))
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotUpdateBudgetPolicy, "failed to update budget policy"))
 		return
+	}
+	// The old subjects/budget may no longer apply: recompute the flags they
+	// derived, clearing the keys the update orphaned. A budget_ref change
+	// needs the same repair even when the subjects are unchanged — the flags
+	// written from the old budget's balance no longer describe this policy.
+	// A failure here leaves stale flags until the next renewal reconcile, so
+	// surface it.
+	dropped := droppedSubjects(previous.Spec.Subjects, policy.Subjects)
+	if len(dropped) > 0 || previous.Spec.BudgetRef != policy.BudgetRef {
+		if err := h.recomputeAfterPolicyChange(c.Request.Context(), tenantID,
+			[]string{previous.Spec.BudgetRef, policy.BudgetRef}, dropped); err != nil {
+			c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotUpdateBudgetPolicy,
+				"budget policy updated but admission flags could not be recomputed: "+err.Error()))
+			return
+		}
 	}
 	c.JSON(http.StatusOK, res)
 }
@@ -163,9 +186,69 @@ func (h *BudgetPoliciesHandler) conflictingRate(ctx context.Context, tenantID, s
 }
 
 func (h *BudgetPoliciesHandler) Delete(c *gin.Context) {
-	if err := h.store.DeleteBudgetPolicy(c.Request.Context(), getTenantID(c), c.Param("id")); err != nil {
+	tenantID := getTenantID(c)
+	id := c.Param("id")
+	policy, err := h.store.GetBudgetPolicy(c.Request.Context(), tenantID, id)
+	if err != nil {
+		c.JSON(http.StatusNotFound, api.NewError(api.ErrCannotGetBudgetPolicy, "budget policy not found"))
+		return
+	}
+	if err := h.store.DeleteBudgetPolicy(c.Request.Context(), tenantID, id); err != nil {
 		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteBudgetPolicy, "failed to delete budget policy"))
 		return
 	}
+	// The policy's flags outlive its row unless they are cleared: a key it
+	// wrote is not re-derived by ingest (no policy writes it again) and
+	// renewal only recomputes a budget's own charge targets, which cannot
+	// tell this subject's key from another budget's.
+	if err := h.recomputeAfterPolicyChange(c.Request.Context(), tenantID,
+		[]string{policy.Spec.BudgetRef}, policy.Spec.Subjects); err != nil {
+		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteBudgetPolicy,
+			"budget policy deleted but admission flags could not be recomputed: "+err.Error()))
+		return
+	}
 	c.Status(http.StatusNoContent)
+}
+
+// recomputeAfterPolicyChange re-derives the admission flags for every
+// (identity, resource) pair ever charged against the given budgets, dropping
+// the keys derived from subjects that no longer apply anywhere. It is the
+// repair half of a policy mutation: the mutation itself only touches Postgres.
+func (h *BudgetPoliciesHandler) recomputeAfterPolicyChange(
+	ctx context.Context, tenantID string, budgetRefs []string, dropSubjects []api.Subject,
+) error {
+	if h.kvStore == nil || (len(budgetRefs) == 0 && len(dropSubjects) == 0) {
+		return nil
+	}
+	seen := make(map[string]bool, len(budgetRefs))
+	for _, budgetRef := range budgetRefs {
+		if budgetRef == "" || seen[budgetRef] {
+			continue
+		}
+		seen[budgetRef] = true
+		targets, err := h.store.ListChargeTargets(ctx, tenantID, budgetRef)
+		if err != nil {
+			return fmt.Errorf("list charge targets for budget %s: %w", budgetRef, err)
+		}
+		if err := balance.RecomputeTargets(ctx, h.store, h.kvStore, tenantID, targets, dropSubjects); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// droppedSubjects returns the subjects present in old but absent from current:
+// the ones whose admission keys a policy update may orphan.
+func droppedSubjects(old, current []api.Subject) []api.Subject {
+	kept := make(map[api.Subject]bool, len(current))
+	for _, subject := range current {
+		kept[subject] = true
+	}
+	var dropped []api.Subject
+	for _, subject := range old {
+		if !kept[subject] {
+			dropped = append(dropped, subject)
+		}
+	}
+	return dropped
 }

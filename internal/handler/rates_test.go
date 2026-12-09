@@ -20,6 +20,11 @@ import (
 type rateStore struct {
 	store.Store
 	catalogRates map[string]*api.ResourceCatalogRate
+	deleteErr    error
+}
+
+func (s *rateStore) DeleteRate(ctx context.Context, tenantID, id string) error {
+	return s.deleteErr
 }
 
 func (s *rateStore) CreateRate(ctx context.Context, tenantID string, rate *api.Rate, actor string) (*api.RateResource, error) {
@@ -229,5 +234,21 @@ func TestResourceRatesEndpoints(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("get status = %d, want %d", rec.Code, http.StatusOK)
+	}
+}
+
+func TestRateDeleteRefusesWhileReferenced(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	h := NewRatesHandler(&rateStore{deleteErr: store.ErrInUse})
+	router.DELETE("/rates/:id", RequireTenant(), h.Delete)
+
+	req := httptest.NewRequest(http.MethodDelete, "/rates/r1", nil)
+	req.Header.Set("X-Tenant", "acme-corp")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusConflict)
 	}
 }

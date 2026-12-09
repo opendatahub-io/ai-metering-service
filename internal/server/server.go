@@ -45,7 +45,7 @@ func New(cfg *config.Config, s store.Store, kv store.KeyStore, renewer *balance.
 	v1.PUT("/budgets/:id", budgets.Update)
 	v1.DELETE("/budgets/:id", budgets.Delete)
 
-	policies := handler.NewBudgetPoliciesHandler(s)
+	policies := handler.NewBudgetPoliciesHandler(s, kv)
 	v1.GET("/budget_policies", policies.List)
 	v1.GET("/budget_policies/:id", policies.Get)
 	v1.POST("/budget_policies", policies.Create)

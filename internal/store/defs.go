@@ -13,6 +13,13 @@ import (
 // applies" — so callers must treat it distinctly from a failed read.
 var ErrKeyNotFound = errors.New("key not found")
 
+// ErrInUse is returned by a delete that would leave a budget policy
+// referencing a missing rate or budget. Policies reference both by id with no
+// database foreign key, so the service must refuse the delete itself: a
+// dangling policy would either break ingestion (a missing rate) or charge a
+// budget that no longer renews (a missing budget).
+var ErrInUse = errors.New("resource is referenced by a budget policy")
+
 type Store interface {
 	ListRates(ctx context.Context, tenantID string, pg Pagination) (*api.Listing[api.RateResource], error)
 	GetRate(ctx context.Context, tenantID, id string) (*api.RateResource, error)

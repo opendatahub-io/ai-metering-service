@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -106,6 +107,11 @@ func (h *BudgetsHandler) Delete(c *gin.Context) {
 			return h.kvStore.DeleteKey(c.Request.Context(), tenantID, balanceKey)
 		})
 	if err != nil {
+		if errors.Is(err, store.ErrInUse) {
+			c.JSON(http.StatusConflict, api.NewError(api.ErrCannotDeleteBudget,
+				"budget is referenced by a budget policy; update or delete the policy first"))
+			return
+		}
 		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteBudget, "failed to delete budget"))
 		return
 	}

@@ -42,12 +42,24 @@ func recomputeFlags(ctx context.Context, s store.Store, kv store.KeyStore, tenan
 //
 // Keys whose policies no longer match (a policy was deleted, or its rate no
 // longer covers the resource) are left untouched rather than deleted:
-// deleting would read as "no budget applies" and fail open. Clearing stale
-// flags is the reconcile path's job.
+// deleting would read as "no budget applies" and fail open, and renewal cannot
+// tell a key it should clear from one another budget still owns. Policy
+// deletion is the one path that knows exactly which subjects stopped applying,
+// so it clears their keys explicitly (see RecomputeTargets).
 func recomputeFlag(ctx context.Context, s store.Store, kv store.KeyStore, tenantID string, identity api.Identity, resource map[string]string) error {
+	states, err := resolveFlagStates(ctx, s, kv, tenantID, identity, resource)
+	if err != nil {
+		return err
+	}
+	return writeFlagStates(ctx, kv, tenantID, states)
+}
+
+// resolveFlagStates derives the current admission state for every key the
+// (identity, resource) pair maps to, folded across every policy that applies.
+func resolveFlagStates(ctx context.Context, s store.Store, kv store.KeyStore, tenantID string, identity api.Identity, resource map[string]string) (map[string]admission.State, error) {
 	applicable, err := accounting.ResolveApplicable(ctx, s, tenantID, identity, resource)
 	if err != nil {
-		return fmt.Errorf("resolve applicable policies: %w", err)
+		return nil, fmt.Errorf("resolve applicable policies: %w", err)
 	}
 
 	states := make(map[string]admission.State)
@@ -68,18 +80,18 @@ func recomputeFlag(ctx context.Context, s store.Store, kv store.KeyStore, tenant
 				continue
 			}
 			if err != nil {
-				return fmt.Errorf("get budget %s: %w", a.Policy.Spec.BudgetRef, err)
+				return nil, fmt.Errorf("get budget %s: %w", a.Policy.Spec.BudgetRef, err)
 			}
 			balance, err = rebuildBalance(ctx, s, kv, *budget)
 			if err != nil {
-				return fmt.Errorf("rebuild balance for budget %s: %w", a.Policy.Spec.BudgetRef, err)
+				return nil, fmt.Errorf("rebuild balance for budget %s: %w", a.Policy.Spec.BudgetRef, err)
 			}
 		case err != nil:
-			return fmt.Errorf("read balance for budget %s: %w", a.Policy.Spec.BudgetRef, err)
+			return nil, fmt.Errorf("read balance for budget %s: %w", a.Policy.Spec.BudgetRef, err)
 		default:
 			balance, err = strconv.ParseInt(balanceStr, 10, 64)
 			if err != nil {
-				return fmt.Errorf("parse balance %q for budget %s: %w", balanceStr, a.Policy.Spec.BudgetRef, err)
+				return nil, fmt.Errorf("parse balance %q for budget %s: %w", balanceStr, a.Policy.Spec.BudgetRef, err)
 			}
 		}
 
@@ -89,7 +101,12 @@ func recomputeFlag(ctx context.Context, s store.Store, kv store.KeyStore, tenant
 		}
 	}
 
-	// Write only the flags that changed — the same rule as the ingest path.
+	return states, nil
+}
+
+// writeFlagStates writes only the flags that changed — the same rule as the
+// ingest path.
+func writeFlagStates(ctx context.Context, kv store.KeyStore, tenantID string, states map[string]admission.State) error {
 	for key, state := range states {
 		current, err := kv.GetKey(ctx, tenantID, key)
 		if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
@@ -100,6 +117,39 @@ func recomputeFlag(ctx context.Context, s store.Store, kv store.KeyStore, tenant
 		}
 		if err := kv.SetKey(ctx, tenantID, key, string(state)); err != nil {
 			return fmt.Errorf("set admission flag %s: %w", key, err)
+		}
+	}
+	return nil
+}
+
+// RecomputeTargets recomputes the admission flags for the given charge targets
+// after a policy change, and clears the keys the change removed.
+//
+// dropSubjects are the subjects of the policy that no longer applies. For each
+// target, a key derived from a dropped subject that the recompute does not
+// produce is deleted: absent means "no budget applies", while the stale value
+// would keep enforcing a deleted policy — a deny that never lifts, or an over
+// that never clears. A key another still-matching policy produces is kept.
+func RecomputeTargets(
+	ctx context.Context, s store.Store, kv store.KeyStore, tenantID string,
+	targets []api.ChargeTarget, dropSubjects []api.Subject,
+) error {
+	for _, target := range targets {
+		states, err := resolveFlagStates(ctx, s, kv, tenantID, target.Identity, target.Resource)
+		if err != nil {
+			return fmt.Errorf("recompute flags for %s: %w", target.Identity.User, err)
+		}
+		for _, subject := range dropSubjects {
+			key := admission.BuildAdmissionKey(tenantID, subject, target.Resource)
+			if _, kept := states[key]; kept {
+				continue
+			}
+			if err := kv.DeleteKey(ctx, tenantID, key); err != nil {
+				return fmt.Errorf("delete stale admission flag %s: %w", key, err)
+			}
+		}
+		if err := writeFlagStates(ctx, kv, tenantID, states); err != nil {
+			return err
 		}
 	}
 	return nil

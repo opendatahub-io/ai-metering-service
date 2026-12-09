@@ -109,9 +109,36 @@ func (s *PGStore) UpdateRate(ctx context.Context, tenantID, id string, rate *api
 }
 
 func (s *PGStore) DeleteRate(ctx context.Context, tenantID, id string) error {
-	_, err := s.db.ExecContext(ctx,
-		`DELETE FROM rates WHERE tenant_id = $1 AND id = $2`, tenantID, id)
-	return err
+	// A policy referencing this rate would fail policy resolution at ingest
+	// (FindPoliciesWithRates errors on an unresolved rate), turning every
+	// matching CloudEvent into a 500. Refuse the delete instead.
+	//
+	// The check and the delete are one statement so no other statement can run
+	// between them: the guard reads the same snapshot the DELETE acts on, and
+	// a referenced rate is never removed. A policy created concurrently after
+	// this snapshot can still land afterwards — closing that window needs a
+	// foreign key, not a transaction.
+	var referenced bool
+	var deleted int64
+	if err := s.db.QueryRowContext(ctx,
+		`WITH guard AS (
+		   SELECT EXISTS (
+		     SELECT 1 FROM budget_policies
+		     WHERE tenant_id = $1 AND (rate_ref = $2 OR overage->>'rate_ref' = $2)
+		   ) AS referenced
+		 ), deleted AS (
+		   DELETE FROM rates
+		   WHERE tenant_id = $1 AND id = $2 AND NOT (SELECT referenced FROM guard)
+		   RETURNING id
+		 )
+		 SELECT (SELECT referenced FROM guard), (SELECT count(*) FROM deleted)`,
+		tenantID, id).Scan(&referenced, &deleted); err != nil {
+		return err
+	}
+	if referenced {
+		return store.ErrInUse
+	}
+	return nil
 }
 
 // Catalog rates — the global resource_rates_catalog table. Read-only from the service's point
@@ -388,10 +415,33 @@ func (s *PGStore) DeleteBudget(ctx context.Context, tenantID, id string, callbac
 	}
 	defer tx.Rollback()
 
-	_, err = tx.ExecContext(ctx,
-		`DELETE FROM budgets WHERE tenant_id = $1 AND id = $2`, tenantID, id)
-	if err != nil {
+	// A dangling policy would keep matching at ingest and recreate the
+	// balance key this delete removes, on a budget that renewal never sees
+	// again (it lists the budgets table) — a balance that can only go
+	// negative and a flag that never lifts. Refuse while referenced.
+	//
+	// Guard and delete are one statement inside the transaction, so the
+	// delete cannot land on a snapshot the guard did not see. As with rates,
+	// a policy created concurrently after this snapshot needs a foreign key
+	// to be excluded entirely.
+	var referenced bool
+	var deleted int64
+	if err := tx.QueryRowContext(ctx,
+		`WITH guard AS (
+		   SELECT EXISTS (
+		     SELECT 1 FROM budget_policies WHERE tenant_id = $1 AND budget_ref = $2
+		   ) AS referenced
+		 ), deleted AS (
+		   DELETE FROM budgets
+		   WHERE tenant_id = $1 AND id = $2 AND NOT (SELECT referenced FROM guard)
+		   RETURNING id
+		 )
+		 SELECT (SELECT referenced FROM guard), (SELECT count(*) FROM deleted)`,
+		tenantID, id).Scan(&referenced, &deleted); err != nil {
 		return err
+	}
+	if referenced {
+		return store.ErrInUse
 	}
 
 	if err := callback(); err != nil {

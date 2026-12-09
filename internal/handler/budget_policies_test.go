@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/opendatahub-io/ai-metering-service/internal/admission"
 	"github.com/opendatahub-io/ai-metering-service/internal/api"
 	"github.com/opendatahub-io/ai-metering-service/internal/store"
 )
@@ -19,8 +20,12 @@ import (
 // set, and the write methods echo the policy back with an id.
 type policyStore struct {
 	store.Store
-	byBudget map[string][]api.BudgetPolicyResource
-	nextID   int
+	byBudget   map[string][]api.BudgetPolicyResource
+	nextID     int
+	policy     *api.BudgetPolicyResource
+	targets    []api.ChargeTarget
+	deleted    bool
+	applicable []api.PolicyWithRates
 }
 
 func (s *policyStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, error) {
@@ -33,6 +38,26 @@ func (s *policyStore) GetRate(ctx context.Context, tenantID, id string) (*api.Ra
 
 func (s *policyStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, error) {
 	return s.byBudget[budgetID], nil
+}
+
+func (s *policyStore) GetBudgetPolicy(ctx context.Context, tenantID, id string) (*api.BudgetPolicyResource, error) {
+	if s.policy == nil {
+		return &api.BudgetPolicyResource{Metadata: api.Metadata{ID: id}}, nil
+	}
+	return s.policy, nil
+}
+
+func (s *policyStore) DeleteBudgetPolicy(ctx context.Context, tenantID, id string) error {
+	s.deleted = true
+	return nil
+}
+
+func (s *policyStore) ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]api.ChargeTarget, error) {
+	return s.targets, nil
+}
+
+func (s *policyStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]api.PolicyWithRates, error) {
+	return s.applicable, nil
 }
 
 func (s *policyStore) CreateBudgetPolicy(ctx context.Context, tenantID string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, error) {
@@ -48,7 +73,7 @@ func submitPolicy(t *testing.T, ps *policyStore, method, path string, policy api
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	h := NewBudgetPoliciesHandler(ps)
+	h := NewBudgetPoliciesHandler(ps, nil)
 	router.POST("/policies", RequireTenant(), h.Create)
 	router.PUT("/policies/:id", RequireTenant(), h.Update)
 
@@ -152,5 +177,131 @@ func TestUpdatePolicyExcludesSelf(t *testing.T) {
 	update := api.BudgetPolicy{BudgetRef: "shared", RateRef: "r2", Subjects: []api.Subject{subj(api.SubjectKindUser, "alice")}}
 	if code := submitPolicy(t, ps, http.MethodPut, "/policies/p1", update); code != http.StatusOK {
 		t.Errorf("status = %d, want %d (self excluded from the conflicting-rate check)", code, http.StatusOK)
+	}
+}
+
+func policyDeleteRouter(ps *policyStore, kv store.KeyStore) *gin.Engine {
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	h := NewBudgetPoliciesHandler(ps, kv)
+	router.DELETE("/policies/:id", RequireTenant(), h.Delete)
+	return router
+}
+
+func deletePolicy(t *testing.T, ps *policyStore, kv store.KeyStore, id string) int {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodDelete, "/policies/"+id, nil)
+	req.Header.Set("X-Tenant", "acme-corp")
+	rec := httptest.NewRecorder()
+	policyDeleteRouter(ps, kv).ServeHTTP(rec, req)
+	return rec.Code
+}
+
+// Moving a policy to a different budget with the same subjects must still
+// recompute: the flags written from the old budget's balance no longer
+// describe the policy, even though no subject was dropped.
+func TestUpdatePolicyBudgetRefChangeRecomputesFlags(t *testing.T) {
+	subject := subj(api.SubjectKindUser, "alice")
+	resource := map[string]string{"model": "m1"}
+	key := admission.BuildAdmissionKey("acme-corp", subject, resource)
+	kv := &budgetKV{keys: map[string]string{
+		key: "deny",
+		// The new budget's balance is positive, so the recompute must lift
+		// the deny the old (exhausted) budget wrote.
+		admission.BuildBalanceKey("acme-corp", "b2"): "100",
+	}}
+	ps := &policyStore{
+		policy: &api.BudgetPolicyResource{
+			Metadata: api.Metadata{ID: "p1"},
+			Spec:     api.BudgetPolicy{BudgetRef: "b1", RateRef: "r1", Subjects: []api.Subject{subject}},
+		},
+		targets: []api.ChargeTarget{{Identity: api.Identity{User: "alice"}, Resource: resource}},
+		applicable: []api.PolicyWithRates{{
+			Policy: api.BudgetPolicyResource{
+				Spec: api.BudgetPolicy{BudgetRef: "b2", Subjects: []api.Subject{subject}},
+			},
+			Items: []api.RateItem{{Resource: resource, Costs: map[string]int64{"input_tokens": 1}}},
+		}},
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	h := NewBudgetPoliciesHandler(ps, kv)
+	router.PUT("/policies/:id", RequireTenant(), h.Update)
+	body, err := json.Marshal(api.BudgetPolicy{BudgetRef: "b2", RateRef: "r1", Subjects: []api.Subject{subject}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/policies/p1", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant", "acme-corp")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if got := kv.keys[key]; got != "allow" {
+		t.Fatalf("admission flag after the budget_ref change = %q, want allow", got)
+	}
+}
+
+// Deleting the last policy for a subject must clear the admission key it
+// produced: absent means "no budget applies", while a leftover deny would
+// enforce a policy that no longer exists, forever.
+func TestDeletePolicyClearsOrphanedAdmissionFlag(t *testing.T) {
+	subject := subj(api.SubjectKindUser, "alice")
+	resource := map[string]string{"model": "m1"}
+	key := admission.BuildAdmissionKey("acme-corp", subject, resource)
+	kv := &budgetKV{keys: map[string]string{key: "deny"}}
+	ps := &policyStore{
+		policy: &api.BudgetPolicyResource{
+			Metadata: api.Metadata{ID: "p1"},
+			Spec:     api.BudgetPolicy{BudgetRef: "b1", Subjects: []api.Subject{subject}},
+		},
+		targets: []api.ChargeTarget{{Identity: api.Identity{User: "alice"}, Resource: resource}},
+	}
+
+	if code := deletePolicy(t, ps, kv, "p1"); code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", code, http.StatusNoContent)
+	}
+	if !ps.deleted {
+		t.Fatal("policy row was not deleted")
+	}
+	if _, ok := kv.keys[key]; ok {
+		t.Fatalf("orphaned admission flag %s was not cleared", key)
+	}
+}
+
+// A key another still-matching policy produces must survive the delete.
+func TestDeletePolicyKeepsFlagAnotherPolicyProduces(t *testing.T) {
+	subject := subj(api.SubjectKindUser, "alice")
+	resource := map[string]string{"model": "m1"}
+	key := admission.BuildAdmissionKey("acme-corp", subject, resource)
+	kv := &budgetKV{keys: map[string]string{
+		key: "allow",
+		// Balance of the surviving policy's budget, so the recompute folds
+		// it without going to Postgres for a rebuild.
+		admission.BuildBalanceKey("acme-corp", "b2"): "100",
+	}}
+	ps := &policyStore{
+		policy: &api.BudgetPolicyResource{
+			Metadata: api.Metadata{ID: "p1"},
+			Spec:     api.BudgetPolicy{BudgetRef: "b1", Subjects: []api.Subject{subject}},
+		},
+		targets: []api.ChargeTarget{{Identity: api.Identity{User: "alice"}, Resource: resource}},
+		applicable: []api.PolicyWithRates{{
+			Policy: api.BudgetPolicyResource{
+				Spec: api.BudgetPolicy{BudgetRef: "b2", Subjects: []api.Subject{subject}},
+			},
+			Items: []api.RateItem{{Resource: resource, Costs: map[string]int64{"input_tokens": 1}}},
+		}},
+	}
+
+	if code := deletePolicy(t, ps, kv, "p1"); code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", code, http.StatusNoContent)
+	}
+	if got := kv.keys[key]; got != "allow" {
+		t.Fatalf("key produced by the surviving policy = %q, want allow", got)
 	}
 }
