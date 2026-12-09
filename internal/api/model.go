@@ -76,15 +76,6 @@ type UtilizationPeriod struct {
 	End   time.Time `json:"end"`
 }
 
-// PolicyWithRates is one budget policy joined with its rate's items — the
-// single-round-trip result of policy resolution (budget_policies JOIN
-// rates), so per-event accounting does not pay a query per policy.
-type PolicyWithRates struct {
-	Policy       BudgetPolicyResource
-	Items        []RateItem
-	OverageItems []RateItem
-}
-
 // CatalogRate is one catalog entry: pricing in integer BU per usage unit
 // for one resource identity. Its shape is deliberately a RateItem — a rate
 // item copied from the catalog is a verbatim copy of resource and costs.
@@ -184,14 +175,6 @@ type Identity struct {
 	Groups       []string `json:"groups,omitempty"`
 	Organization string   `json:"organization,omitempty"`
 	Tenant       string   `json:"tenant,omitempty"`
-}
-
-// ChargeTarget is one (identity, resource) pair that has been charged
-// against a budget — the unit of admission-flag recompute after a budget's
-// balance changes other than through a usage event (renewal, reconciliation).
-type ChargeTarget struct {
-	Identity Identity
-	Resource map[string]string
 }
 
 type Listing[T any] struct {

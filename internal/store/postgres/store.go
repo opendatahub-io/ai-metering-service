@@ -514,7 +514,7 @@ func (s *PGStore) DeleteBudgetPolicy(ctx context.Context, tenantID, id string) e
 // no per-policy GetRate query. The LEFT JOIN keeps a policy whose rate was
 // deleted visible (NULL items) — surfaced as an error below, mirroring the
 // old per-policy GetRate failure instead of silently dropping the policy.
-func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]api.PolicyWithRates, error) {
+func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, error) {
 	// Build JSONB containment conditions for each identity dimension.
 	// subjects @> '[{"kind":"user","name":"alice"}]'::jsonb
 	conditions := []string{}
@@ -578,7 +578,7 @@ func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, id
 	}
 	defer rows.Close()
 
-	var resolved []api.PolicyWithRates
+	var resolved []store.PolicyWithRates
 	for rows.Next() {
 		var p api.BudgetPolicyResource
 		var subjectsJSON, overageJSON, itemsJSON, overageItemsJSON []byte
@@ -605,7 +605,7 @@ func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, id
 		if err := json.Unmarshal(itemsJSON, &items); err != nil {
 			return nil, fmt.Errorf("unmarshal rate %s items: %w", p.Spec.RateRef, err)
 		}
-		entry := api.PolicyWithRates{Policy: p, Items: items}
+		entry := store.PolicyWithRates{Policy: p, Items: items}
 		if overageItemsJSON != nil {
 			if err := json.Unmarshal(overageItemsJSON, &entry.OverageItems); err != nil {
 				return nil, fmt.Errorf("unmarshal overage rate items: %w", err)
@@ -784,7 +784,7 @@ func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn 
 // ingest — can lift that flag; bounding the query would strand those
 // identities. At single-cluster scale the distinct pairs per budget are
 // bounded by the tenant's active users times resources.
-func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]api.ChargeTarget, error) {
+func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]store.ChargeTarget, error) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT DISTINCT u.identity, u.resource
 		 FROM usage u JOIN usage_charges c ON c.usage_id = u.id
@@ -795,13 +795,13 @@ func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID stri
 	}
 	defer rows.Close()
 
-	var targets []api.ChargeTarget
+	var targets []store.ChargeTarget
 	for rows.Next() {
 		var identityJSON, resourceJSON []byte
 		if err := rows.Scan(&identityJSON, &resourceJSON); err != nil {
 			return nil, err
 		}
-		var target api.ChargeTarget
+		var target store.ChargeTarget
 		if err := json.Unmarshal(identityJSON, &target.Identity); err != nil {
 			return nil, fmt.Errorf("parse identity for budget %s: %w", budgetID, err)
 		}

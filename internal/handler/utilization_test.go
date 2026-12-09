@@ -18,7 +18,7 @@ type utilizationStore struct {
 	store.Store
 	budgets    map[string]*api.BudgetResource
 	listing    *api.Listing[api.BudgetResource]
-	policies   []api.PolicyWithRates
+	policies   []store.PolicyWithRates
 	byBudget   []api.BudgetPolicyResource
 	charges    int64
 	userCharge int64
@@ -36,7 +36,7 @@ func (s *utilizationStore) GetBudget(ctx context.Context, tenantID, id string) (
 	return b, nil
 }
 
-func (s *utilizationStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]api.PolicyWithRates, error) {
+func (s *utilizationStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, error) {
 	return s.policies, nil
 }
 
@@ -105,7 +105,7 @@ func TestUtilizationMe(t *testing.T) {
 	budget := testBudget()
 	us := &utilizationStore{
 		budgets: map[string]*api.BudgetResource{"b1": budget},
-		policies: []api.PolicyWithRates{{
+		policies: []store.PolicyWithRates{{
 			Policy: api.BudgetPolicyResource{
 				Metadata: api.Metadata{ID: "p1"},
 				Spec: api.BudgetPolicy{
@@ -168,7 +168,7 @@ func TestUtilizationMe_DeduplicatesSharedBudget(t *testing.T) {
 	budget := testBudget()
 	us := &utilizationStore{
 		budgets: map[string]*api.BudgetResource{"b1": budget},
-		policies: []api.PolicyWithRates{
+		policies: []store.PolicyWithRates{
 			{Policy: api.BudgetPolicyResource{Spec: api.BudgetPolicy{BudgetRef: "b1", Subjects: []api.Subject{{Kind: api.SubjectKindUser, Name: "alice"}}}}},
 			{Policy: api.BudgetPolicyResource{Spec: api.BudgetPolicy{BudgetRef: "b1", Subjects: []api.Subject{{Kind: api.SubjectKindGroup, Name: "team"}}}}},
 		},

@@ -54,7 +54,7 @@ type Store interface {
 	// joined with its rate's items — one round trip instead of a policy
 	// query plus a rate query per policy. A policy whose rate no longer
 	// resolves errors, mirroring the old per-policy GetRate failure.
-	FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]api.PolicyWithRates, error)
+	FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]PolicyWithRates, error)
 	FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, error)
 
 	// Renewal — period-boundary refills of budget balances.
@@ -62,7 +62,7 @@ type Store interface {
 	// ListChargeTargets returns the distinct (identity, resource) pairs ever
 	// charged against a budget — the inputs for recomputing the admission
 	// flags a renewal affects.
-	ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]api.ChargeTarget, error)
+	ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]ChargeTarget, error)
 	// SumBudgetCharges returns the BU charged to a budget for usage events
 	// whose timestamp falls in the half-open window [from, to). This is the
 	// ledger-derived spend that renewal, reconcile, and rebuild all derive
@@ -131,6 +131,17 @@ type BudgetRenewal struct {
 // balance is derived from the closed period's ledger — rather than skipped
 // with a stale balance behind an advanced claim.
 type RenewalFunc func(ctx context.Context, renewal *BudgetRenewal) error
+
+type ChargeTarget struct {
+	Identity api.Identity
+	Resource map[string]string
+}
+
+type PolicyWithRates struct {
+	Policy       api.BudgetPolicyResource
+	Items        []api.RateItem
+	OverageItems []api.RateItem
+}
 
 type UsageRecord struct {
 	ID         int64             `json:"id"`

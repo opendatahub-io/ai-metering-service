@@ -19,14 +19,14 @@ type fakeStore struct {
 	rates    map[string]*api.RateResource
 }
 
-func (f *fakeStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]api.PolicyWithRates, error) {
-	var resolved []api.PolicyWithRates
+func (f *fakeStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, error) {
+	var resolved []store.PolicyWithRates
 	for _, policy := range f.policies {
 		rate, ok := f.rates[policy.Spec.RateRef]
 		if !ok {
 			return nil, fmt.Errorf("get rate %s: rate does not resolve", policy.Spec.RateRef)
 		}
-		entry := api.PolicyWithRates{Policy: policy, Items: rate.Spec.Items}
+		entry := store.PolicyWithRates{Policy: policy, Items: rate.Spec.Items}
 		if policy.Spec.Overage != nil && policy.Spec.Overage.RateRef != "" {
 			if ovr, ok := f.rates[policy.Spec.Overage.RateRef]; ok {
 				entry.OverageItems = ovr.Spec.Items

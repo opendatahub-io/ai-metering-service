@@ -169,21 +169,21 @@ type fakeRenewalStore struct {
 	policies         []api.BudgetPolicyResource
 	budgetPolicies   []api.BudgetPolicyResource
 	rates            map[string]*api.RateResource
-	targets          []api.ChargeTarget
+	targets          []store.ChargeTarget
 	budget           *api.BudgetResource
 	sumBudgetCharges func(from, to time.Time) int64
 }
 
-func (f *fakeRenewalStore) FindPoliciesWithRates(_ context.Context, _ string, _ api.Identity) ([]api.PolicyWithRates, error) {
+func (f *fakeRenewalStore) FindPoliciesWithRates(_ context.Context, _ string, _ api.Identity) ([]store.PolicyWithRates, error) {
 	// Join the policies with their rates, the way the single-query
 	// resolution does; a missing rate errors like the real LEFT JOIN path.
-	var resolved []api.PolicyWithRates
+	var resolved []store.PolicyWithRates
 	for _, policy := range f.policies {
 		rate, ok := f.rates[policy.Spec.RateRef]
 		if !ok {
 			return nil, fmt.Errorf("get rate %s: rate does not resolve", policy.Spec.RateRef)
 		}
-		resolved = append(resolved, api.PolicyWithRates{Policy: policy, Items: rate.Spec.Items})
+		resolved = append(resolved, store.PolicyWithRates{Policy: policy, Items: rate.Spec.Items})
 	}
 	return resolved, nil
 }
@@ -211,7 +211,7 @@ func (f *fakeRenewalStore) GetRate(_ context.Context, _, id string) (*api.RateRe
 	return rate, nil
 }
 
-func (f *fakeRenewalStore) ListChargeTargets(_ context.Context, _, _ string) ([]api.ChargeTarget, error) {
+func (f *fakeRenewalStore) ListChargeTargets(_ context.Context, _, _ string) ([]store.ChargeTarget, error) {
 	return f.targets, nil
 }
 
