@@ -2,7 +2,10 @@ package handler
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -190,7 +193,12 @@ func (h *BudgetPoliciesHandler) Delete(c *gin.Context) {
 	id := c.Param("id")
 	policy, err := h.store.GetBudgetPolicy(c.Request.Context(), tenantID, id)
 	if err != nil {
-		respondStoreError(c, err, api.ErrCannotGetBudgetPolicy, "budget policy not found", "failed to get budget policy")
+		if errors.Is(err, sql.ErrNoRows) {
+			c.Status(http.StatusNoContent)
+			return
+		}
+		log.Printf("failed to get budget policy for delete: %v", err)
+		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteBudgetPolicy, "failed to delete budget policy"))
 		return
 	}
 	if err := h.store.DeleteBudgetPolicy(c.Request.Context(), tenantID, id); err != nil {

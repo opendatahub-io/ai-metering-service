@@ -363,9 +363,16 @@ func TestBudgetPolicyUpdate_MapsStoreErrors(t *testing.T) {
 	}
 }
 
-func TestBudgetPolicyDelete_PreReadMissingRowIs404(t *testing.T) {
+func TestBudgetPolicyDelete_MissingRowIsIdempotent204(t *testing.T) {
 	ps := &policyStore{getPolicyErr: sql.ErrNoRows}
-	if code := deletePolicy(t, ps, nil, "missing"); code != http.StatusNotFound {
-		t.Fatalf("status = %d, want %d", code, http.StatusNotFound)
+	if code := deletePolicy(t, ps, nil, "missing"); code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", code, http.StatusNoContent)
+	}
+}
+
+func TestBudgetPolicyDelete_StoreFailureIs500(t *testing.T) {
+	ps := &policyStore{getPolicyErr: errors.New("connection reset")}
+	if code := deletePolicy(t, ps, nil, "p1"); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", code, http.StatusInternalServerError)
 	}
 }
