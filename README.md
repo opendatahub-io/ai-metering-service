@@ -30,11 +30,13 @@ rollback is meaningful), embedded in the binary and applied at startup before
 the service serves traffic — the same mechanism models-as-a-service uses.
 
 The only prerequisites are a database and a role with DDL rights on it; there
-is no manual SQL step on install, and upgrading is deploying a new image. A
-database created by the previous hand-applied `schema.sql` is detected (tables
-present, no version table), baselined at the initial version, and converged by
-the later migrations. A failed migration stops startup rather than leaving a
-partially applied schema in place.
+is no manual SQL step on install, and upgrading is deploying a new image.
+
+A database created by the previous hand-applied `schema.sql` needs no special
+treatment: the initial migration creates every object with `IF NOT EXISTS`, so
+it converges an existing schema in place and records the version. A failed or
+interrupted migration stops startup rather than serving a partially applied
+schema; the version stays marked dirty until an operator repairs it.
 
 ## REST API
 
