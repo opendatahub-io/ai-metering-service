@@ -117,6 +117,13 @@ func TestGroupKeySegmentEscapesLiteralSlash(t *testing.T) {
 	if want := "ai-metering:acme-corp:admit:group:a%25b:" + hash; pct.Groups[0] != want {
 		t.Fatalf("percent group key: got %q, want %q", pct.Groups[0], want)
 	}
+	// A name that already spells the escape sequence stays distinct from the
+	// name it would encode to.
+	literalEscape := BuildAdmissionKeys("acme-corp", api.Identity{Groups: []string{"a%2Fb"}}, resource)
+	slash := BuildAdmissionKeys("acme-corp", api.Identity{Groups: []string{"a/b"}}, resource)
+	if literalEscape.Groups[0] == slash.Groups[0] {
+		t.Fatalf("literal %q and %q group names must not share a key", "a%2Fb", "a/b")
+	}
 }
 
 func TestBuildAdmissionKey_MatchesBuildAdmissionKeys(t *testing.T) {

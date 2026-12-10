@@ -80,6 +80,59 @@ func TestRecomputeTargetsKeepsFlagStillOwnedByPolicy(t *testing.T) {
 	}
 }
 
+// With an organization on the identity the group flag lives at the qualified
+// key ("org/name"); the plain key must stay untouched, or a second identity
+// without the organization would read a flag that is not its own.
+func TestRecomputeFlag_GroupQualifiedByOrganization(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	subject := api.Subject{Kind: api.SubjectKindGroup, Name: "engineering"}
+	identity := api.Identity{Groups: []string{"engineering"}, Organization: "research", Tenant: tenantID}
+	policies := []api.BudgetPolicyResource{{Spec: api.BudgetPolicy{
+		BudgetRef: "b1", RateRef: "rate-1", Subjects: []api.Subject{subject},
+	}}}
+	s, kv := recomputeFixture(t, map[string]int64{"b1": -1}, policies)
+
+	if err := recomputeFlag(context.Background(), s, kv, tenantID, identity, resource); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	qualified := admission.BuildAdmissionKey(tenantID, subject, resource, "research")
+	plain := admission.BuildAdmissionKey(tenantID, subject, resource, "")
+	if got := kv.data[qualified]; got != string(admission.StateDeny) {
+		t.Fatalf("qualified group flag = %q, want deny", got)
+	}
+	if _, exists := kv.data[plain]; exists {
+		t.Fatal("plain group flag must not be written for an org-scoped identity")
+	}
+}
+
+// The stale-flag drop builds its key from the charge target's organization, so
+// deleting a group policy clears the qualified key and leaves the plain one.
+func TestRecomputeTargetsDeletesQualifiedGroupFlag(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	subject := api.Subject{Kind: api.SubjectKindGroup, Name: "engineering"}
+	qualified := admission.BuildAdmissionKey(tenantID, subject, resource, "research")
+	plain := admission.BuildAdmissionKey(tenantID, subject, resource, "")
+	kv := newFakeKeyStore()
+	kv.data[qualified] = string(admission.StateDeny)
+	kv.data[plain] = string(admission.StateAllow)
+	targets := []store.ChargeTarget{{
+		Identity: api.Identity{Groups: []string{"engineering"}, Organization: "research", Tenant: tenantID},
+		Resource: resource,
+	}}
+	s := &fakeRenewalStore{rates: map[string]*api.RateResource{}}
+
+	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}); err != nil {
+		t.Fatal(err)
+	}
+	if !kv.deleted[qualified] {
+		t.Fatal("qualified group flag was not deleted")
+	}
+	if got := kv.data[plain]; got != string(admission.StateAllow) {
+		t.Fatalf("plain group flag = %q, want it untouched", got)
+	}
+}
+
 func TestFlagStorageErrorsStopRecompute(t *testing.T) {
 	resource := map[string]string{"model": "m1"}
 	subject := api.Subject{Kind: api.SubjectKindUser, Name: "alice"}

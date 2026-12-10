@@ -500,6 +500,33 @@ func TestMatchSubjects_AllKinds(t *testing.T) {
 	}
 }
 
+// Group subjects may be org-qualified ("org/name", the first "/" is the
+// separator) or plain ("name", matching any organization). Identity group
+// names are names, not patterns: a literal "research/eng" group never matches
+// a qualified subject, because the subject's slash always reads as
+// qualification.
+func TestMatchSubjects_QualifiedGroups(t *testing.T) {
+	qualified := api.Subject{Kind: api.SubjectKindGroup, Name: "research/eng"}
+	otherOrg := api.Subject{Kind: api.SubjectKindGroup, Name: "other/eng"}
+	plain := api.Subject{Kind: api.SubjectKindGroup, Name: "eng"}
+
+	withOrg := api.Identity{Groups: []string{"eng"}, Organization: "research", Tenant: "acme-corp"}
+	if got := MatchSubjects([]api.Subject{qualified, otherOrg, plain}, withOrg); len(got) != 2 ||
+		got[0] != qualified || got[1] != plain {
+		t.Fatalf("org research/eng: expected the qualified and the plain subject, got %+v", got)
+	}
+
+	noOrg := api.Identity{Groups: []string{"eng"}, Tenant: "acme-corp"}
+	if got := MatchSubjects([]api.Subject{qualified, plain}, noOrg); len(got) != 1 || got[0] != plain {
+		t.Fatalf("no organization: expected the plain subject only, got %+v", got)
+	}
+
+	literalSlash := api.Identity{Groups: []string{"research/eng"}, Tenant: "acme-corp"}
+	if got := MatchSubjects([]api.Subject{qualified, plain}, literalSlash); len(got) != 0 {
+		t.Fatalf("literal-slash group name must not match either subject, got %+v", got)
+	}
+}
+
 func TestMatchSubjects_NoMatch(t *testing.T) {
 	subjects := []api.Subject{
 		{Kind: api.SubjectKindUser, Name: "bob"},
