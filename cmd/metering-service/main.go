@@ -67,6 +67,12 @@ func initPostgres(cfg *config.Config) store.Store {
 	if err := db.Ping(); err != nil {
 		log.Fatalf("failed to connect to database: %v", err)
 	}
+	// The service owns its schema: apply any outstanding migrations before the
+	// store is used. A failure stops startup rather than serving a partially
+	// applied schema.
+	if err := postgres.Migrate(context.Background(), db); err != nil {
+		log.Fatalf("failed to apply database migrations: %v", err)
+	}
 	return postgres.New(db)
 }
 

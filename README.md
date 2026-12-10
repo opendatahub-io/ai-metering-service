@@ -22,6 +22,22 @@ A library crate that Praxis (the AI Gateway proxy) links to read admission flags
 - Fold every identity level's flag (user, groups, organization, tenant) most restrictively: `deny` beats `over` beats `allow`
 - Return the folded admission state to Praxis for enforcement
 
+## Database schema
+
+The service owns its PostgreSQL schema. `migrations/` holds numbered
+`golang-migrate` files (`NNNN_name.up.sql`, with a `.down.sql` where a
+rollback is meaningful), embedded in the binary and applied at startup before
+the service serves traffic — the same mechanism models-as-a-service uses.
+
+The only prerequisites are a database and a role with DDL rights on it; there
+is no manual SQL step on install, and upgrading is deploying a new image.
+
+A database created by the previous hand-applied `schema.sql` needs no special
+treatment: the initial migration creates every object with `IF NOT EXISTS`, so
+it converges an existing schema in place and records the version. A failed or
+interrupted migration stops startup rather than serving a partially applied
+schema; the version stays marked dirty until an operator repairs it.
+
 ## REST API
 
 All management endpoints require the `X-Tenant` header.
