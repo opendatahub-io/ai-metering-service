@@ -185,7 +185,11 @@ func (at *admissionTest) balanceKey(i int) string {
 }
 
 func (at *admissionTest) flagKeyFor(kind, name string) string {
-	return admission.BuildAdmissionKey(tenant, api.Subject{Kind: api.SubjectKind(kind), Name: name}, at.resource, "")
+	return at.flagKeyForOrg(kind, name, "")
+}
+
+func (at *admissionTest) flagKeyForOrg(kind, name, organization string) string {
+	return admission.BuildAdmissionKey(tenant, api.Subject{Kind: api.SubjectKind(kind), Name: name}, at.resource, organization)
 }
 
 func (at *admissionTest) clearFlag(kind, name string) {
@@ -238,7 +242,12 @@ func (at *admissionTest) expectFlag(t *testing.T, want string) {
 
 func (at *admissionTest) expectFlagFor(t *testing.T, kind, name, want string) {
 	t.Helper()
-	key := at.flagKeyFor(kind, name)
+	at.expectFlagForOrg(t, kind, name, "", want)
+}
+
+func (at *admissionTest) expectFlagForOrg(t *testing.T, kind, name, organization, want string) {
+	t.Helper()
+	key := at.flagKeyForOrg(kind, name, organization)
 	if got := redisGet(t, at.client, key); got != want {
 		t.Fatalf("admission flag %s: expected %s, got %s", key, want, got)
 	}

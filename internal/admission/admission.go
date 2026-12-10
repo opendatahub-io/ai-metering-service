@@ -50,20 +50,45 @@ func BuildReverseMapEntry(tenantID string, resource map[string]string) (key stri
 	return key, value, nil
 }
 
-// qualifyGroupName qualifies a group name with the organization when one is
-// present, so two organizations under the same tenant that define a group
-// with the same name do not share a flag. Without an organization the name
-// is used as-is (vanilla RHOAI without AI Grid organizations). A name that
-// already contains a "/" is already qualified (an org-scoped policy subject)
-// and is returned as-is.
-func qualifyGroupName(name, organization string) string {
-	if strings.Contains(name, "/") {
-		return name
+// escapeKeySegment percent-encodes the two characters that carry meaning in a
+// group key segment: the "/" that separates organization from name, and "%"
+// itself. Group names may legally contain "/" (Keycloak full-path groups and
+// similar), so without this a literal "research/eng" group would alias with
+// the "eng" group of organization "research". MaaS group validation forbids
+// "%", so the encoding is unambiguous; "%" is escaped anyway for safety.
+func escapeKeySegment(segment string) string {
+	if !strings.ContainsAny(segment, "%/") {
+		return segment
+	}
+	return strings.NewReplacer("%", "%25", "/", "%2F").Replace(segment)
+}
+
+// policyGroupSegment builds the key segment for a group named by a policy
+// subject. Subject names are either plain ("eng"), qualified with the identity's
+// organization, or explicitly org-qualified ("research/eng"); the first "/"
+// is the qualification separator.
+//
+// A group whose literal name contains "/" cannot be targeted by a policy — the
+// slash always reads as qualification. Identity-side groups are different: they
+// are names, not patterns, and are escaped whole (see identityGroupSegment).
+func policyGroupSegment(subjectName, organization string) string {
+	if org, name, qualified := strings.Cut(subjectName, "/"); qualified {
+		return escapeKeySegment(org) + "/" + escapeKeySegment(name)
 	}
 	if organization != "" {
-		return organization + "/" + name
+		return escapeKeySegment(organization) + "/" + escapeKeySegment(subjectName)
 	}
-	return name
+	return escapeKeySegment(subjectName)
+}
+
+// identityGroupSegment builds the key segment for a group carried by the
+// identity. The whole group name is one component: it may legitimately contain
+// "/", and that slash must never be read as a qualification separator.
+func identityGroupSegment(organization, group string) string {
+	if organization != "" {
+		return escapeKeySegment(organization) + "/" + escapeKeySegment(group)
+	}
+	return escapeKeySegment(group)
 }
 
 // BuildAdmissionKey builds the admission flag key for one (subject, resource)
@@ -73,7 +98,7 @@ func qualifyGroupName(name, organization string) string {
 func BuildAdmissionKey(tenantID string, subject api.Subject, resource map[string]string, organization string) string {
 	name := subject.Name
 	if subject.Kind == api.SubjectKindGroup {
-		name = qualifyGroupName(name, organization)
+		name = policyGroupSegment(name, organization)
 	}
 	return fmt.Sprintf("ai-metering:%s:admit:%s:%s:%s",
 		tenantID, subject.Kind, name, ResourceHash(resource))
@@ -91,7 +116,7 @@ func BuildAdmissionKeys(tenantID string, identity api.Identity, resource map[str
 	}
 
 	for _, group := range identity.Groups {
-		name := qualifyGroupName(group, identity.Organization)
+		name := identityGroupSegment(identity.Organization, group)
 		keys.Groups = append(keys.Groups, fmt.Sprintf("ai-metering:%s:admit:group:%s:%s", tenantID, name, hash))
 	}
 

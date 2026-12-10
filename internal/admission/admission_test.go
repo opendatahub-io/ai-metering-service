@@ -78,6 +78,47 @@ func TestBuildAdmissionKey(t *testing.T) {
 	}
 }
 
+// A group name that literally contains "/" must not alias with the qualified
+// segment of an organization. Identity-side names are escaped whole; policy
+// subjects use the first "/" as the qualification separator.
+func TestGroupKeySegmentEscapesLiteralSlash(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	qualified := api.Subject{Kind: "group", Name: "eng"}
+
+	// Identity side: org research + group eng, versus org-less group "research/eng".
+	withOrg := BuildAdmissionKeys("acme-corp", api.Identity{Groups: []string{"eng"}, Organization: "research"}, resource)
+	literal := BuildAdmissionKeys("acme-corp", api.Identity{Groups: []string{"research/eng"}}, resource)
+	hash := ResourceHash(resource)
+	if want := "ai-metering:acme-corp:admit:group:research/eng:" + hash; withOrg.Groups[0] != want {
+		t.Fatalf("qualified group key: got %q, want %q", withOrg.Groups[0], want)
+	}
+	if want := "ai-metering:acme-corp:admit:group:research%2Feng:" + hash; literal.Groups[0] != want {
+		t.Fatalf("literal-slash group key: got %q, want %q", literal.Groups[0], want)
+	}
+	if withOrg.Groups[0] == literal.Groups[0] {
+		t.Fatal("literal-slash group and qualified org/group must not share a key")
+	}
+
+	// Policy subjects: a qualified subject resolves to the same segment the
+	// identity side builds; an unqualified subject is qualified by the
+	// identity's organization.
+	if got, want := BuildAdmissionKey("acme-corp", qualified, resource, "research"), withOrg.Groups[0]; got != want {
+		t.Fatalf("policy subject key: got %q, want %q", got, want)
+	}
+	explicit := api.Subject{Kind: "group", Name: "research/eng"}
+	if got, want := BuildAdmissionKey("acme-corp", explicit, resource, "research"), withOrg.Groups[0]; got != want {
+		t.Fatalf("explicitly qualified subject key: got %q, want %q", got, want)
+	}
+
+	// A literal name containing "%" is escaped as well, keeping the encoding
+	// unambiguous ("%" is not a legal MaaS group character today, but the
+	// escape must be reversible).
+	pct := BuildAdmissionKeys("acme-corp", api.Identity{Groups: []string{"a%b"}}, resource)
+	if want := "ai-metering:acme-corp:admit:group:a%25b:" + hash; pct.Groups[0] != want {
+		t.Fatalf("percent group key: got %q, want %q", pct.Groups[0], want)
+	}
+}
+
 func TestBuildAdmissionKey_MatchesBuildAdmissionKeys(t *testing.T) {
 	// The subject-based builder must agree with the identity-based builder
 	// for the same (kind, name, resource) — the Rust crate reads these keys.
