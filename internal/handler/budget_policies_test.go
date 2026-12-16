@@ -3,9 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -29,23 +27,25 @@ type policyStore struct {
 	deleted    bool
 	applicable []store.PolicyWithRates
 
-	getPolicyErr    error
-	updatePolicyErr error
+	getPolicyErr    store.StoreError
+	updatePolicyErr store.StoreError
+	deletePolicyErr store.StoreError
+	listTargetsErr  store.StoreError
 }
 
-func (s *policyStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, error) {
+func (s *policyStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, store.StoreError) {
 	return &api.BudgetResource{}, nil
 }
 
-func (s *policyStore) GetRate(ctx context.Context, tenantID, id string) (*api.RateResource, error) {
+func (s *policyStore) GetRate(ctx context.Context, tenantID, id string) (*api.RateResource, store.StoreError) {
 	return &api.RateResource{}, nil
 }
 
-func (s *policyStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, error) {
+func (s *policyStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, store.StoreError) {
 	return s.byBudget[budgetID], nil
 }
 
-func (s *policyStore) GetBudgetPolicy(ctx context.Context, tenantID, id string) (*api.BudgetPolicyResource, error) {
+func (s *policyStore) GetBudgetPolicy(ctx context.Context, tenantID, id string) (*api.BudgetPolicyResource, store.StoreError) {
 	if s.getPolicyErr != nil {
 		return nil, s.getPolicyErr
 	}
@@ -55,25 +55,31 @@ func (s *policyStore) GetBudgetPolicy(ctx context.Context, tenantID, id string) 
 	return s.policy, nil
 }
 
-func (s *policyStore) DeleteBudgetPolicy(ctx context.Context, tenantID, id string) error {
+func (s *policyStore) DeleteBudgetPolicy(ctx context.Context, tenantID, id string) store.StoreError {
+	if s.deletePolicyErr != nil {
+		return s.deletePolicyErr
+	}
 	s.deleted = true
 	return nil
 }
 
-func (s *policyStore) ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]store.ChargeTarget, error) {
+func (s *policyStore) ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]store.ChargeTarget, store.StoreError) {
+	if s.listTargetsErr != nil {
+		return nil, s.listTargetsErr
+	}
 	return s.targets, nil
 }
 
-func (s *policyStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, error) {
+func (s *policyStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	return s.applicable, nil
 }
 
-func (s *policyStore) CreateBudgetPolicy(ctx context.Context, tenantID string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, error) {
+func (s *policyStore) CreateBudgetPolicy(ctx context.Context, tenantID string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, store.StoreError) {
 	s.nextID++
 	return &api.BudgetPolicyResource{Metadata: api.Metadata{ID: fmt.Sprintf("p%d", s.nextID), CreatedBy: actor, UpdatedBy: actor}, Spec: *policy}, nil
 }
 
-func (s *policyStore) UpdateBudgetPolicy(ctx context.Context, tenantID, id string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, error) {
+func (s *policyStore) UpdateBudgetPolicy(ctx context.Context, tenantID, id string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, store.StoreError) {
 	if s.updatePolicyErr != nil {
 		return nil, s.updatePolicyErr
 	}
@@ -320,11 +326,11 @@ func TestDeletePolicyKeepsFlagAnotherPolicyProduces(t *testing.T) {
 func TestBudgetPolicyGet_MapsStoreErrors(t *testing.T) {
 	cases := []struct {
 		name string
-		err  error
+		err  store.StoreError
 		want int
 	}{
-		{"missing row is 404", sql.ErrNoRows, http.StatusNotFound},
-		{"store failure is 500", errors.New("connection reset"), http.StatusInternalServerError},
+		{"missing row is 404", store.NewErrNotFound("not found"), http.StatusNotFound},
+		{"store failure is 500", store.NewErrInternal("connection reset"), http.StatusInternalServerError},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -349,9 +355,9 @@ func TestBudgetPolicyUpdate_MapsStoreErrors(t *testing.T) {
 		ps   *policyStore
 		want int
 	}{
-		{"pre-read missing row is 404", &policyStore{getPolicyErr: sql.ErrNoRows}, http.StatusNotFound},
-		{"pre-read failure is 500", &policyStore{getPolicyErr: errors.New("connection reset")}, http.StatusInternalServerError},
-		{"write failure is 500", &policyStore{updatePolicyErr: errors.New("deadlock detected")}, http.StatusInternalServerError},
+		{"pre-read missing row is 404", &policyStore{getPolicyErr: store.NewErrNotFound("not found")}, http.StatusNotFound},
+		{"pre-read failure is 500", &policyStore{getPolicyErr: store.NewErrInternal("connection reset")}, http.StatusInternalServerError},
+		{"write failure is 500", &policyStore{updatePolicyErr: store.NewErrInternal("deadlock detected")}, http.StatusInternalServerError},
 		{"success", &policyStore{}, http.StatusOK},
 	}
 	for _, tc := range cases {
@@ -363,9 +369,63 @@ func TestBudgetPolicyUpdate_MapsStoreErrors(t *testing.T) {
 	}
 }
 
-func TestBudgetPolicyDelete_PreReadMissingRowIs404(t *testing.T) {
-	ps := &policyStore{getPolicyErr: sql.ErrNoRows}
+func TestBudgetPolicyDelete_MissingRowIs404(t *testing.T) {
+	ps := &policyStore{getPolicyErr: store.NewErrNotFound("not found")}
 	if code := deletePolicy(t, ps, nil, "missing"); code != http.StatusNotFound {
 		t.Fatalf("status = %d, want %d", code, http.StatusNotFound)
+	}
+}
+
+func TestBudgetPolicyDelete_StoreFailureIs500(t *testing.T) {
+	ps := &policyStore{getPolicyErr: store.NewErrInternal("connection reset")}
+	if code := deletePolicy(t, ps, nil, "p1"); code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", code, http.StatusInternalServerError)
+	}
+}
+
+func TestBudgetPolicyDelete_RecomputeFailureKeepsRow(t *testing.T) {
+	ps := &policyStore{
+		policy: &api.BudgetPolicyResource{
+			Metadata: api.Metadata{ID: "p1"},
+			Spec:     api.BudgetPolicy{BudgetRef: "b1", RateRef: "r1", Subjects: []api.Subject{subj(api.SubjectKindUser, "alice")}},
+		},
+		listTargetsErr: store.NewErrInternal("redis timeout"),
+	}
+	code := deletePolicy(t, ps, &budgetKV{keys: map[string]string{}}, "p1")
+	if code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", code, http.StatusInternalServerError)
+	}
+	if ps.deleted {
+		t.Fatal("policy row was deleted despite recompute failure")
+	}
+}
+
+func TestBudgetPolicyDelete_RetryAfterRecomputeFailure(t *testing.T) {
+	kv := &budgetKV{keys: map[string]string{}}
+	ps := &policyStore{
+		policy: &api.BudgetPolicyResource{
+			Metadata: api.Metadata{ID: "p1"},
+			Spec:     api.BudgetPolicy{BudgetRef: "b1", RateRef: "r1", Subjects: []api.Subject{subj(api.SubjectKindUser, "alice")}},
+		},
+		listTargetsErr: store.NewErrInternal("redis timeout"),
+	}
+
+	// First attempt: recompute fails, row must survive.
+	code := deletePolicy(t, ps, kv, "p1")
+	if code != http.StatusInternalServerError {
+		t.Fatalf("first attempt: status = %d, want %d", code, http.StatusInternalServerError)
+	}
+	if ps.deleted {
+		t.Fatal("first attempt: row deleted despite recompute failure")
+	}
+
+	// Second attempt: recompute succeeds, row is deleted.
+	ps.listTargetsErr = nil
+	code = deletePolicy(t, ps, kv, "p1")
+	if code != http.StatusNoContent {
+		t.Fatalf("retry: status = %d, want %d", code, http.StatusNoContent)
+	}
+	if !ps.deleted {
+		t.Fatal("retry: row not deleted after successful recompute")
 	}
 }

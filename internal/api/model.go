@@ -171,7 +171,7 @@ type OverageSpec struct {
 }
 
 type Identity struct {
-	User         string   `json:"user"`
+	User         string   `json:"user,omitempty"`
 	Groups       []string `json:"groups,omitempty"`
 	Organization string   `json:"organization,omitempty"`
 	Tenant       string   `json:"tenant,omitempty"`

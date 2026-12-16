@@ -20,13 +20,13 @@ type usageStore struct {
 	lastTenant string
 }
 
-func (s *usageStore) QueryUsage(ctx context.Context, tenantID string, query *api.UsageQuery) (*api.UsageResult, error) {
+func (s *usageStore) QueryUsage(ctx context.Context, tenantID string, query *api.UsageQuery) (*api.UsageResult, store.StoreError) {
 	s.lastQ = query
 	s.lastTenant = tenantID
 	return s.result, nil
 }
 
-func (s *usageStore) DeleteAllUsage(ctx context.Context, tenantID string) (int64, error) {
+func (s *usageStore) DeleteAllUsage(ctx context.Context, tenantID string) (int64, store.StoreError) {
 	return s.deleted, nil
 }
 
@@ -184,6 +184,54 @@ func TestValidatePercentiles(t *testing.T) {
 	}
 	if err := validatePercentiles("p100"); err == nil {
 		t.Error("invalid percentile not rejected")
+	}
+}
+
+func TestValidateGranularity(t *testing.T) {
+	for _, g := range []string{"", "total", "minute", "hour", "day", "week", "month"} {
+		if err := validateGranularity(g); err != nil {
+			t.Errorf("valid granularity %q rejected: %v", g, err)
+		}
+	}
+	for _, g := range []string{"year", "1 day", "'; DROP TABLE", "DAY"} {
+		if err := validateGranularity(g); err == nil {
+			t.Errorf("invalid granularity %q not rejected", g)
+		}
+	}
+}
+
+func TestUsageQuery_RejectsInvalidGranularity(t *testing.T) {
+	us := &usageStore{result: &api.UsageResult{}}
+	router := usageRouter(us)
+
+	req := httptest.NewRequest(http.MethodGet, "/usage?granularity='+OR+1%3D1--", nil)
+	req.Header.Set("X-Tenant", "acme-corp")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if us.lastQ != nil {
+		t.Fatal("invalid granularity must not reach the store")
+	}
+}
+
+func TestUsageQueryMe_RejectsInvalidGranularity(t *testing.T) {
+	us := &usageStore{result: &api.UsageResult{}}
+	router := usageRouter(us)
+
+	req := httptest.NewRequest(http.MethodGet, "/my/usage?granularity=year", nil)
+	req.Header.Set("X-Tenant", "acme-corp")
+	req.Header.Set("X-User", "alice")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if us.lastQ != nil {
+		t.Fatal("invalid granularity must not reach the store")
 	}
 }
 

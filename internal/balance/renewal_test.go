@@ -2,7 +2,6 @@ package balance
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
 	"strconv"
 	"testing"
@@ -132,26 +131,26 @@ func newFakeKeyStore() *fakeKeyStore {
 	return &fakeKeyStore{data: map[string]string{}, written: map[string]bool{}, deleted: map[string]bool{}}
 }
 
-func (f *fakeKeyStore) SetKey(_ context.Context, _, key, value string) error {
+func (f *fakeKeyStore) SetKey(_ context.Context, _, key, value string) store.StoreError {
 	f.data[key] = value
 	f.written[key] = true
 	return nil
 }
 
-func (f *fakeKeyStore) GetKey(_ context.Context, _, key string) (string, error) {
+func (f *fakeKeyStore) GetKey(_ context.Context, _, key string) (string, store.StoreError) {
 	if v, ok := f.data[key]; ok {
 		return v, nil
 	}
-	return "", store.ErrKeyNotFound
+	return "", store.NewErrNotFound("key not found")
 }
 
-func (f *fakeKeyStore) DeleteKey(_ context.Context, _, key string) error {
+func (f *fakeKeyStore) DeleteKey(_ context.Context, _, key string) store.StoreError {
 	delete(f.data, key)
 	f.deleted[key] = true
 	return nil
 }
 
-func (f *fakeKeyStore) DecrKey(_ context.Context, _, key string, value int64) (int64, error) {
+func (f *fakeKeyStore) DecrKey(_ context.Context, _, key string, value int64) (int64, store.StoreError) {
 	v, _ := strconv.ParseInt(f.data[key], 10, 64)
 	v -= value
 	f.data[key] = strconv.FormatInt(v, 10)
@@ -176,44 +175,42 @@ type fakeRenewalStore struct {
 	sumBudgetCharges func(from, to time.Time) int64
 }
 
-func (f *fakeRenewalStore) FindPoliciesWithRates(_ context.Context, _ string, _ api.Identity) ([]store.PolicyWithRates, error) {
-	// Join the policies with their rates, the way the single-query
-	// resolution does; a missing rate errors like the real LEFT JOIN path.
+func (f *fakeRenewalStore) FindPoliciesWithRates(_ context.Context, _ string, _ api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	var resolved []store.PolicyWithRates
 	for _, policy := range f.policies {
 		rate, ok := f.rates[policy.Spec.RateRef]
 		if !ok {
-			return nil, fmt.Errorf("get rate %s: rate does not resolve", policy.Spec.RateRef)
+			return nil, store.NewErrInternal(fmt.Sprintf("rate %s does not resolve", policy.Spec.RateRef))
 		}
 		resolved = append(resolved, store.PolicyWithRates{Policy: policy, Items: rate.Spec.Items})
 	}
 	return resolved, nil
 }
 
-func (f *fakeRenewalStore) FindPoliciesForBudget(_ context.Context, _, _ string) ([]api.BudgetPolicyResource, error) {
+func (f *fakeRenewalStore) FindPoliciesForBudget(_ context.Context, _, _ string) ([]api.BudgetPolicyResource, store.StoreError) {
 	return f.budgetPolicies, nil
 }
 
-func (f *fakeRenewalStore) GetBudget(_ context.Context, _, id string) (*api.BudgetResource, error) {
+func (f *fakeRenewalStore) GetBudget(_ context.Context, _, id string) (*api.BudgetResource, store.StoreError) {
 	if f.budget != nil && f.budget.Metadata.ID == id {
 		return f.budget, nil
 	}
-	return nil, sql.ErrNoRows
+	return nil, store.NewErrNotFound("not found")
 }
 
-func (f *fakeRenewalStore) SumBudgetCharges(_ context.Context, _, _ string, from, to time.Time) (int64, error) {
+func (f *fakeRenewalStore) SumBudgetCharges(_ context.Context, _, _ string, from, to time.Time) (int64, store.StoreError) {
 	return f.sumBudgetCharges(from, to), nil
 }
 
-func (f *fakeRenewalStore) GetRate(_ context.Context, _, id string) (*api.RateResource, error) {
+func (f *fakeRenewalStore) GetRate(_ context.Context, _, id string) (*api.RateResource, store.StoreError) {
 	rate, ok := f.rates[id]
 	if !ok {
-		return nil, fmt.Errorf("rate %s not found", id)
+		return nil, store.NewErrNotFound(fmt.Sprintf("rate %s not found", id))
 	}
 	return rate, nil
 }
 
-func (f *fakeRenewalStore) ListChargeTargets(_ context.Context, _, _ string) ([]store.ChargeTarget, error) {
+func (f *fakeRenewalStore) ListChargeTargets(_ context.Context, _, _ string) ([]store.ChargeTarget, store.StoreError) {
 	return f.targets, nil
 }
 

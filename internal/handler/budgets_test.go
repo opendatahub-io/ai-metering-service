@@ -3,9 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -21,36 +19,35 @@ type budgetStore struct {
 	store.Store
 	budgets      map[string]*api.BudgetResource
 	listing      *api.Listing[api.BudgetResource]
-	createErr    error
-	getBudgetErr error
-	updateErr    error
-	deleteErr    error
+	createErr    store.StoreError
+	getBudgetErr store.StoreError
+	updateErr    store.StoreError
+	deleteErr    store.StoreError
 	deletedKey   string
 	charges      int64
 	policies     []store.PolicyWithRates
 	targets      []store.ChargeTarget
 }
 
-func (s *budgetStore) ListBudgets(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.BudgetResource], error) {
+func (s *budgetStore) ListBudgets(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.BudgetResource], store.StoreError) {
 	if s.listing == nil {
 		return &api.Listing[api.BudgetResource]{}, nil
 	}
 	return s.listing, nil
 }
 
-func (s *budgetStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, error) {
+func (s *budgetStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, store.StoreError) {
 	if s.getBudgetErr != nil {
 		return nil, s.getBudgetErr
 	}
 	b, ok := s.budgets[id]
 	if !ok {
-		// The Postgres store surfaces a missing row as sql.ErrNoRows.
-		return nil, sql.ErrNoRows
+		return nil, store.NewErrNotFound("budget not found")
 	}
 	return b, nil
 }
 
-func (s *budgetStore) CreateBudget(ctx context.Context, tenantID string, budget *api.Budget, actor string, callback func(res *api.BudgetResource) error) (*api.BudgetResource, error) {
+func (s *budgetStore) CreateBudget(ctx context.Context, tenantID string, budget *api.Budget, actor string, callback func(res *api.BudgetResource) error) (*api.BudgetResource, store.StoreError) {
 	if s.createErr != nil {
 		return nil, s.createErr
 	}
@@ -60,13 +57,13 @@ func (s *budgetStore) CreateBudget(ctx context.Context, tenantID string, budget 
 	}
 	if callback != nil {
 		if err := callback(res); err != nil {
-			return nil, err
+			return nil, store.NewErrInternal(err.Error())
 		}
 	}
 	return res, nil
 }
 
-func (s *budgetStore) UpdateBudget(ctx context.Context, tenantID, id string, budget *api.Budget, actor string, callback func(previousLimit int64, res *api.BudgetResource) error) (*api.BudgetResource, int64, error) {
+func (s *budgetStore) UpdateBudget(ctx context.Context, tenantID, id string, budget *api.Budget, actor string, callback func(previousLimit int64, res *api.BudgetResource) error) (*api.BudgetResource, int64, store.StoreError) {
 	if s.updateErr != nil {
 		return nil, 0, s.updateErr
 	}
@@ -76,34 +73,36 @@ func (s *budgetStore) UpdateBudget(ctx context.Context, tenantID, id string, bud
 		Spec:     *budget,
 	}
 	if err := callback(old.Spec.Limit, res); err != nil {
-		return nil, 0, err
+		return nil, 0, store.NewErrInternal(err.Error())
 	}
 	s.budgets[id] = res
 	return res, old.Spec.Limit, nil
 }
 
-func (s *budgetStore) FindPoliciesForBudget(context.Context, string, string) ([]api.BudgetPolicyResource, error) {
+func (s *budgetStore) FindPoliciesForBudget(context.Context, string, string) ([]api.BudgetPolicyResource, store.StoreError) {
 	return nil, nil
 }
 
-func (s *budgetStore) SumBudgetCharges(context.Context, string, string, time.Time, time.Time) (int64, error) {
+func (s *budgetStore) SumBudgetCharges(context.Context, string, string, time.Time, time.Time) (int64, store.StoreError) {
 	return s.charges, nil
 }
 
-func (s *budgetStore) ListChargeTargets(context.Context, string, string) ([]store.ChargeTarget, error) {
+func (s *budgetStore) ListChargeTargets(context.Context, string, string) ([]store.ChargeTarget, store.StoreError) {
 	return s.targets, nil
 }
 
-func (s *budgetStore) FindPoliciesWithRates(context.Context, string, api.Identity) ([]store.PolicyWithRates, error) {
+func (s *budgetStore) FindPoliciesWithRates(context.Context, string, api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	return s.policies, nil
 }
 
-func (s *budgetStore) DeleteBudget(ctx context.Context, tenantID, id string, callback func() error) error {
+func (s *budgetStore) DeleteBudget(ctx context.Context, tenantID, id string, callback func() error) store.StoreError {
 	if s.deleteErr != nil {
 		return s.deleteErr
 	}
 	if callback != nil {
-		return callback()
+		if err := callback(); err != nil {
+			return store.NewErrInternal(err.Error())
+		}
 	}
 	return nil
 }
@@ -113,20 +112,20 @@ type budgetKV struct {
 	keys map[string]string
 }
 
-func (k *budgetKV) SetKey(ctx context.Context, tenantID, key, value string) error {
+func (k *budgetKV) SetKey(ctx context.Context, tenantID, key, value string) store.StoreError {
 	k.keys[key] = value
 	return nil
 }
 
-func (k *budgetKV) DeleteKey(ctx context.Context, tenantID, key string) error {
+func (k *budgetKV) DeleteKey(ctx context.Context, tenantID, key string) store.StoreError {
 	delete(k.keys, key)
 	return nil
 }
 
-func (k *budgetKV) GetKey(ctx context.Context, tenantID, key string) (string, error) {
+func (k *budgetKV) GetKey(ctx context.Context, tenantID, key string) (string, store.StoreError) {
 	value, ok := k.keys[key]
 	if !ok {
-		return "", store.ErrKeyNotFound
+		return "", store.NewErrNotFound("key not found")
 	}
 	return value, nil
 }
@@ -354,8 +353,22 @@ func TestBudgetUtilizationReportsOverage(t *testing.T) {
 	}
 }
 
+func TestBudgetDelete_MissingRowIs404(t *testing.T) {
+	bs := &budgetStore{deleteErr: store.NewErrNotFound("not found")}
+	router := budgetRouter(bs, &budgetKV{keys: map[string]string{}})
+
+	req := httptest.NewRequest(http.MethodDelete, "/budgets/missing", nil)
+	req.Header.Set("X-Tenant", "acme-corp")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusNotFound)
+	}
+}
+
 func TestBudgetDeleteRefusesWhileReferenced(t *testing.T) {
-	bs := &budgetStore{deleteErr: store.ErrInUse}
+	bs := &budgetStore{deleteErr: store.NewErrInUse("budget is referenced by a budget policy")}
 	router := budgetRouter(bs, &budgetKV{keys: map[string]string{}})
 
 	req := httptest.NewRequest(http.MethodDelete, "/budgets/b1", nil)
@@ -391,7 +404,7 @@ func TestBudgetDelete(t *testing.T) {
 // database is not a missing budget.
 func TestBudgetGet_StoreFailureIs500(t *testing.T) {
 	bs := &budgetStore{budgets: map[string]*api.BudgetResource{}}
-	bs.getBudgetErr = errors.New("connection reset")
+	bs.getBudgetErr = store.NewErrInternal("connection reset")
 	router := budgetRouter(bs, &budgetKV{keys: map[string]string{}})
 
 	req := httptest.NewRequest(http.MethodGet, "/budgets/b1", nil)
@@ -406,7 +419,7 @@ func TestBudgetGet_StoreFailureIs500(t *testing.T) {
 
 func TestBudgetUpdate_NotFoundIs404(t *testing.T) {
 	bs := &budgetStore{budgets: map[string]*api.BudgetResource{}}
-	bs.updateErr = sql.ErrNoRows
+	bs.updateErr = store.NewErrNotFound("not found")
 	router := budgetRouter(bs, &budgetKV{keys: map[string]string{}})
 
 	body, _ := json.Marshal(api.Budget{Name: "b", Limit: 10, PeriodStart: time.Now().UTC(), PeriodDuration: "P1M", RenewalType: api.RenewalDrain})
@@ -423,7 +436,7 @@ func TestBudgetUpdate_NotFoundIs404(t *testing.T) {
 
 func TestBudgetUpdate_StoreFailureIs500(t *testing.T) {
 	bs := &budgetStore{budgets: map[string]*api.BudgetResource{}}
-	bs.updateErr = errors.New("deadlock detected")
+	bs.updateErr = store.NewErrInternal("deadlock detected")
 	router := budgetRouter(bs, &budgetKV{keys: map[string]string{}})
 
 	body, _ := json.Marshal(api.Budget{Name: "b", Limit: 10, PeriodStart: time.Now().UTC(), PeriodDuration: "P1M", RenewalType: api.RenewalDrain})

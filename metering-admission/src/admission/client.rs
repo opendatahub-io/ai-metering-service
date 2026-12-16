@@ -17,20 +17,15 @@ pub enum AdmissionResult {
 }
 
 impl AdmissionResult {
-    /// from_value parses a flag value as the Go service writes it. An
-    /// unexpected value is corrupt state: deny is the defense-in-depth
-    /// answer (mirroring Go's OverageState treatment of invalid rows),
-    /// since reading it as absent would fail open.
-    fn from_value(value: &str) -> AdmissionResult {
+    fn from_value(value: &str) -> Option<AdmissionResult> {
         match value {
-            "allow" => AdmissionResult::Allowed,
-            "over" => AdmissionResult::Over,
-            _ => AdmissionResult::Denied,
+            "allow" => Some(AdmissionResult::Allowed),
+            "over" => Some(AdmissionResult::Over),
+            "deny" => Some(AdmissionResult::Denied),
+            _ => None,
         }
     }
 
-    /// most_restrictive mirrors Go's admission.MostRestrictive: deny beats
-    /// over beats allow.
     fn most_restrictive(self, other: AdmissionResult) -> AdmissionResult {
         use AdmissionResult::*;
         if self == Denied || other == Denied {
@@ -74,21 +69,29 @@ impl AdmissionClient {
         resource: &Resource<'_>,
     ) -> Result<AdmissionResult, AdmissionError> {
         let keys = build_admission_keys(&identity.tenant, identity, resource);
-        let all: Vec<String> = keys.all().into_iter().map(str::to_string).collect();
+        let key_strs = keys.all();
+        let values = self.store.get(key_strs).await?;
 
-        let values = self.store.get(&all).await?;
-
-        Ok(values
-            .into_iter()
-            .flatten()
-            .map(|value| AdmissionResult::from_value(&value))
-            .fold(AdmissionResult::Allowed, AdmissionResult::most_restrictive))
+        let mut result = AdmissionResult::Allowed;
+        for (key, value) in key_strs.iter().zip(values.iter()) {
+            if let Some(v) = value {
+                match AdmissionResult::from_value(v) {
+                    Some(r) => result = result.most_restrictive(r),
+                    None => return Err(AdmissionError::CorruptState {
+                        key: key.clone(),
+                        value: v.clone(),
+                    }),
+                }
+            }
+        }
+        Ok(result)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::Subject;
     use async_trait::async_trait;
 
     struct MockStore(Vec<Option<String>>);
@@ -106,10 +109,13 @@ mod tests {
 
     fn identity() -> Identity {
         Identity {
-            user: "alice".to_string(),
-            groups: vec!["engineering".to_string(), "ml-team".to_string()],
-            organization: Some("research".to_string()),
             tenant: "acme-corp".to_string(),
+            subjects: vec![
+                Subject { kind: "user".into(), id: "alice".into() },
+                Subject { kind: "group".into(), id: "engineering".into() },
+                Subject { kind: "group".into(), id: "ml-team".into() },
+                Subject { kind: "organization".into(), id: "research".into() },
+            ],
         }
     }
 
@@ -140,12 +146,11 @@ mod tests {
 
     #[test]
     fn from_value_parses_go_states() {
-        assert_eq!(AdmissionResult::from_value("allow"), AdmissionResult::Allowed);
-        assert_eq!(AdmissionResult::from_value("over"), AdmissionResult::Over);
-        assert_eq!(AdmissionResult::from_value("deny"), AdmissionResult::Denied);
-        // Corrupt state fails closed.
-        assert_eq!(AdmissionResult::from_value(""), AdmissionResult::Denied);
-        assert_eq!(AdmissionResult::from_value("bogus"), AdmissionResult::Denied);
+        assert_eq!(AdmissionResult::from_value("allow"), Some(AdmissionResult::Allowed));
+        assert_eq!(AdmissionResult::from_value("over"), Some(AdmissionResult::Over));
+        assert_eq!(AdmissionResult::from_value("deny"), Some(AdmissionResult::Denied));
+        assert_eq!(AdmissionResult::from_value(""), None);
+        assert_eq!(AdmissionResult::from_value("bogus"), None);
     }
 
     // The identity above expands to 5 keys: user, 2 groups, organization,
@@ -182,10 +187,12 @@ mod tests {
     }
 
     #[test]
-    fn check_admission_fails_closed_on_corrupt_value() {
-        assert_eq!(
-            check(vec![Some("bogus".into()), None, None, None, None]),
-            AdmissionResult::Denied
-        );
+    fn check_admission_returns_corrupt_state_on_bad_value() {
+        let client = client(vec![Some("bogus".into()), None, None, None, None]);
+        let result = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(client.check_admission(&identity(), &resource()));
+        assert!(matches!(result, Err(AdmissionError::CorruptState { .. })));
     }
 }

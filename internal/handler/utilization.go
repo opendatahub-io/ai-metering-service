@@ -1,7 +1,6 @@
 package handler
 
 import (
-	"database/sql"
 	"errors"
 	"net/http"
 	"sort"
@@ -119,17 +118,17 @@ func (h *UtilizationHandler) Me(c *gin.Context) {
 		seen[ref] = true
 
 		budget, err := h.store.GetBudget(c.Request.Context(), tenantID, ref)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue // a policy outliving its budget must not fail the view
+		if errors.Is(err, store.ErrNotFound) {
+			continue
 		}
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotGetBudget, "failed to get budget"))
 			return
 		}
 
-		u, err := balance.Utilization(c.Request.Context(), h.store, tenantID, *budget, now)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotGetBudget, err.Error()))
+		u, utilErr := balance.Utilization(c.Request.Context(), h.store, tenantID, *budget, now)
+		if utilErr != nil {
+			c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotGetBudget, utilErr.Error()))
 			return
 		}
 		// The caller's own charges in the same window Spent sums — on a

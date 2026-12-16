@@ -190,21 +190,20 @@ func (h *BudgetPoliciesHandler) Delete(c *gin.Context) {
 	id := c.Param("id")
 	policy, err := h.store.GetBudgetPolicy(c.Request.Context(), tenantID, id)
 	if err != nil {
-		respondStoreError(c, err, api.ErrCannotGetBudgetPolicy, "budget policy not found", "failed to get budget policy")
+		respondStoreError(c, err, api.ErrCannotDeleteBudgetPolicy, "budget policy not found", "failed to delete budget policy")
+		return
+	}
+	// Recompute flags before deleting the row: if cleanup fails the row
+	// is still there and the caller can retry the whole operation. Deleting
+	// first would lose the subjects list needed for flag cleanup.
+	if err := h.recomputeAfterPolicyChange(c.Request.Context(), tenantID,
+		[]string{policy.Spec.BudgetRef}, policy.Spec.Subjects); err != nil {
+		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteBudgetPolicy,
+			"failed to recompute admission flags before delete: "+err.Error()))
 		return
 	}
 	if err := h.store.DeleteBudgetPolicy(c.Request.Context(), tenantID, id); err != nil {
 		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteBudgetPolicy, "failed to delete budget policy"))
-		return
-	}
-	// The policy's flags outlive its row unless they are cleared: a key it
-	// wrote is not re-derived by ingest (no policy writes it again) and
-	// renewal only recomputes a budget's own charge targets, which cannot
-	// tell this subject's key from another budget's.
-	if err := h.recomputeAfterPolicyChange(c.Request.Context(), tenantID,
-		[]string{policy.Spec.BudgetRef}, policy.Spec.Subjects); err != nil {
-		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteBudgetPolicy,
-			"budget policy deleted but admission flags could not be recomputed: "+err.Error()))
 		return
 	}
 	c.Status(http.StatusNoContent)

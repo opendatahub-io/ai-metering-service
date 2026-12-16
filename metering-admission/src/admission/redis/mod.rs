@@ -6,7 +6,13 @@ use super::{AdmissionError, KVStore};
 
 impl From<redis::RedisError> for AdmissionError {
     fn from(error: redis::RedisError) -> Self {
-        AdmissionError::BackendError(error.to_string())
+        if error.is_timeout() {
+            AdmissionError::Timeout
+        } else if error.is_connection_refusal() || error.is_io_error() {
+            AdmissionError::Unavailable(error.to_string())
+        } else {
+            AdmissionError::Backend(error.to_string())
+        }
     }
 }
 

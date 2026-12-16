@@ -3,9 +3,7 @@ package handler
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -22,37 +20,37 @@ import (
 type rateStore struct {
 	store.Store
 	catalogRates map[string]*api.ResourceCatalogRate
-	deleteErr    error
-	getRateErr   error
-	updateErr    error
+	deleteErr    store.StoreError
+	getRateErr   store.StoreError
+	updateErr    store.StoreError
 }
 
-func (s *rateStore) GetRate(ctx context.Context, tenantID, id string) (*api.RateResource, error) {
+func (s *rateStore) GetRate(ctx context.Context, tenantID, id string) (*api.RateResource, store.StoreError) {
 	if s.getRateErr != nil {
 		return nil, s.getRateErr
 	}
 	return &api.RateResource{Metadata: api.Metadata{ID: id, TenantID: tenantID}, Spec: api.Rate{Name: "r"}}, nil
 }
 
-func (s *rateStore) DeleteRate(ctx context.Context, tenantID, id string) error {
+func (s *rateStore) DeleteRate(ctx context.Context, tenantID, id string) store.StoreError {
 	return s.deleteErr
 }
 
-func (s *rateStore) CreateRate(ctx context.Context, tenantID string, rate *api.Rate, actor string) (*api.RateResource, error) {
+func (s *rateStore) CreateRate(ctx context.Context, tenantID string, rate *api.Rate, actor string) (*api.RateResource, store.StoreError) {
 	return &api.RateResource{Metadata: api.Metadata{ID: "r1", CreatedBy: actor, UpdatedBy: actor}, Spec: *rate}, nil
 }
 
-func (s *rateStore) UpdateRate(ctx context.Context, tenantID, id string, rate *api.Rate, actor string) (*api.RateResource, error) {
+func (s *rateStore) UpdateRate(ctx context.Context, tenantID, id string, rate *api.Rate, actor string) (*api.RateResource, store.StoreError) {
 	if s.updateErr != nil {
 		return nil, s.updateErr
 	}
 	return &api.RateResource{Metadata: api.Metadata{ID: id, UpdatedBy: actor}, Spec: *rate}, nil
 }
 
-func (s *rateStore) GetCatalogRate(ctx context.Context, id string) (*api.ResourceCatalogRate, error) {
+func (s *rateStore) GetCatalogRate(ctx context.Context, id string) (*api.ResourceCatalogRate, store.StoreError) {
 	b, ok := s.catalogRates[id]
 	if !ok {
-		return nil, fmt.Errorf("resource rate %q not found", id)
+		return nil, store.NewErrNotFound(fmt.Sprintf("resource rate %q not found", id))
 	}
 	return b, nil
 }
@@ -203,13 +201,13 @@ type catalogRateStore struct {
 	catalogRate *api.ResourceCatalogRate
 }
 
-func (s *catalogRateStore) ListCatalogRates(ctx context.Context, pg store.Pagination, provider, modelPrefix string) (*api.Listing[api.ResourceCatalogRate], error) {
+func (s *catalogRateStore) ListCatalogRates(ctx context.Context, pg store.Pagination, provider, modelPrefix string) (*api.Listing[api.ResourceCatalogRate], store.StoreError) {
 	return s.listing, nil
 }
 
-func (s *catalogRateStore) GetCatalogRate(ctx context.Context, id string) (*api.ResourceCatalogRate, error) {
+func (s *catalogRateStore) GetCatalogRate(ctx context.Context, id string) (*api.ResourceCatalogRate, store.StoreError) {
 	if s.catalogRate == nil {
-		return nil, fmt.Errorf("not found")
+		return nil, store.NewErrNotFound("not found")
 	}
 	return s.catalogRate, nil
 }
@@ -251,19 +249,28 @@ func TestResourceRatesEndpoints(t *testing.T) {
 	}
 }
 
-func TestRateDeleteRefusesWhileReferenced(t *testing.T) {
+func deleteRate(t *testing.T, rs *rateStore, id string) int {
+	t.Helper()
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	h := NewRatesHandler(&rateStore{deleteErr: store.ErrInUse})
+	h := NewRatesHandler(rs)
 	router.DELETE("/rates/:id", RequireTenant(), h.Delete)
-
-	req := httptest.NewRequest(http.MethodDelete, "/rates/r1", nil)
+	req := httptest.NewRequest(http.MethodDelete, "/rates/"+id, nil)
 	req.Header.Set("X-Tenant", "acme-corp")
 	rec := httptest.NewRecorder()
 	router.ServeHTTP(rec, req)
+	return rec.Code
+}
 
-	if rec.Code != http.StatusConflict {
-		t.Fatalf("status = %d, want %d", rec.Code, http.StatusConflict)
+func TestRateDeleteRefusesWhileReferenced(t *testing.T) {
+	if code := deleteRate(t, &rateStore{deleteErr: store.NewErrInUse("rate is referenced by a budget policy")}, "r1"); code != http.StatusConflict {
+		t.Fatalf("status = %d, want %d", code, http.StatusConflict)
+	}
+}
+
+func TestRateDelete_MissingRowIs404(t *testing.T) {
+	if code := deleteRate(t, &rateStore{deleteErr: store.NewErrNotFound("not found")}, "missing"); code != http.StatusNotFound {
+		t.Fatalf("status = %d, want %d", code, http.StatusNotFound)
 	}
 }
 
@@ -293,11 +300,11 @@ func putRate(t *testing.T, rs *rateStore, id string) int {
 func TestRateGet_MapsStoreErrors(t *testing.T) {
 	cases := []struct {
 		name string
-		err  error
+		err  store.StoreError
 		want int
 	}{
-		{"missing row is 404", sql.ErrNoRows, http.StatusNotFound},
-		{"store failure is 500", errors.New("connection reset"), http.StatusInternalServerError},
+		{"missing row is 404", store.NewErrNotFound("not found"), http.StatusNotFound},
+		{"store failure is 500", store.NewErrInternal("connection reset"), http.StatusInternalServerError},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -313,10 +320,10 @@ func TestRateGet_MapsStoreErrors(t *testing.T) {
 }
 
 func TestRateUpdate_MapsStoreErrors(t *testing.T) {
-	if code := putRate(t, &rateStore{updateErr: sql.ErrNoRows}, "missing"); code != http.StatusNotFound {
+	if code := putRate(t, &rateStore{updateErr: store.NewErrNotFound("not found")}, "missing"); code != http.StatusNotFound {
 		t.Fatalf("missing rate: status = %d, want %d", code, http.StatusNotFound)
 	}
-	if code := putRate(t, &rateStore{updateErr: errors.New("deadlock detected")}, "r1"); code != http.StatusInternalServerError {
+	if code := putRate(t, &rateStore{updateErr: store.NewErrInternal("deadlock detected")}, "r1"); code != http.StatusInternalServerError {
 		t.Fatalf("store failure: status = %d, want %d", code, http.StatusInternalServerError)
 	}
 	if code := putRate(t, &rateStore{}, "r1"); code != http.StatusOK {

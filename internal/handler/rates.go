@@ -89,7 +89,7 @@ func (h *RatesHandler) Delete(c *gin.Context) {
 				"rate is referenced by a budget policy; update or delete the policy first"))
 			return
 		}
-		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteRate, "failed to delete rate"))
+		respondStoreError(c, err, api.ErrCannotDeleteRate, "rate not found", "failed to delete rate")
 		return
 	}
 	c.Status(http.StatusNoContent)

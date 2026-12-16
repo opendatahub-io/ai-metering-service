@@ -3,7 +3,6 @@ package handler
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -38,10 +37,10 @@ type fakeStore struct {
 	budgetPolicies []api.BudgetPolicyResource
 	currentSpent   int64
 	spent          func(from, to time.Time) int64
-	getBudgetErr   error
+	getBudgetErr   store.StoreError
 }
 
-func (s *fakeStore) GetBudget(_ context.Context, _, id string) (*api.BudgetResource, error) {
+func (s *fakeStore) GetBudget(_ context.Context, _, id string) (*api.BudgetResource, store.StoreError) {
 	if s.getBudgetErr != nil {
 		return nil, s.getBudgetErr
 	}
@@ -51,7 +50,7 @@ func (s *fakeStore) GetBudget(_ context.Context, _, id string) (*api.BudgetResou
 	return s.budget, nil
 }
 
-func (s *fakeStore) FindPoliciesForBudget(_ context.Context, _, _ string) ([]api.BudgetPolicyResource, error) {
+func (s *fakeStore) FindPoliciesForBudget(_ context.Context, _, _ string) ([]api.BudgetPolicyResource, store.StoreError) {
 	return s.budgetPolicies, nil
 }
 
@@ -59,21 +58,21 @@ func (s *fakeStore) FindPoliciesForBudget(_ context.Context, _, _ string) ([]api
 // returns currentSpent, which is only sound for a budget still in its first
 // period (the prev-period query is never made): a rollover test must set this
 // or the carry arithmetic would silently use the current-period figure.
-func (s *fakeStore) SumBudgetCharges(_ context.Context, _, _ string, from, to time.Time) (int64, error) {
+func (s *fakeStore) SumBudgetCharges(_ context.Context, _, _ string, from, to time.Time) (int64, store.StoreError) {
 	if s.spent != nil {
 		return s.spent(from, to), nil
 	}
 	return s.currentSpent, nil
 }
 
-func (s *fakeStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, error) {
+func (s *fakeStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	return s.policies, nil
 }
 
 // SettleUsage mirrors the real CTE's semantics for the tests: each charge
 // consumes one chargeInserted flag, in order; the settled refs — those the
 // marker accepted — are returned for the handler to decrement.
-func (s *fakeStore) SettleUsage(ctx context.Context, record *store.UsageRecord, charges []store.UsageCharge) ([]string, error) {
+func (s *fakeStore) SettleUsage(ctx context.Context, record *store.UsageRecord, charges []store.UsageCharge) ([]string, store.StoreError) {
 	var settled []string
 	for _, charge := range charges {
 		inserted := s.chargeInserted[s.insertChargeCalls]
@@ -106,23 +105,23 @@ func newFakeKV(balance int64) *fakeKV {
 	return &fakeKV{balance: balance, set: make(map[string]string)}
 }
 
-func (k *fakeKV) DecrKey(ctx context.Context, tenantID, key string, value int64) (int64, error) {
+func (k *fakeKV) DecrKey(ctx context.Context, tenantID, key string, value int64) (int64, store.StoreError) {
 	k.decrCalls++
 	k.balance -= value
 	return k.balance, nil
 }
 
-func (k *fakeKV) GetKey(ctx context.Context, tenantID, key string) (string, error) {
+func (k *fakeKV) GetKey(ctx context.Context, tenantID, key string) (string, store.StoreError) {
 	if v, ok := k.set[key]; ok {
 		return v, nil
 	}
 	if !k.missing && strings.Contains(key, ":balance:") {
 		return strconv.FormatInt(k.balance, 10), nil
 	}
-	return "", store.ErrKeyNotFound
+	return "", store.NewErrNotFound("key not found")
 }
 
-func (k *fakeKV) SetKey(ctx context.Context, tenantID, key, value string) error {
+func (k *fakeKV) SetKey(ctx context.Context, tenantID, key, value string) store.StoreError {
 	k.set[key] = value
 	return nil
 }
@@ -345,7 +344,7 @@ const limit100 = int64(100)
 // A policy outliving its budget has no counter to repair and nothing to
 // charge: the same skip the flag-recompute path takes.
 func TestApplyChargeSkipsBudgetThatNoLongerExists(t *testing.T) {
-	h := NewEventsHandler(&fakeStore{getBudgetErr: sql.ErrNoRows}, newFakeKV(0))
+	h := NewEventsHandler(&fakeStore{getBudgetErr: store.NewErrNotFound("not found")}, newFakeKV(0))
 	kv := h.kvStore.(*fakeKV)
 	kv.missing = true
 

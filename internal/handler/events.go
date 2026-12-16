@@ -2,7 +2,6 @@ package handler
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -292,22 +291,20 @@ func (h *EventsHandler) decrementBalances(ctx context.Context, tenantID, eventID
 func (h *EventsHandler) applyCharge(ctx context.Context, tenantID, budgetRef string, cost int64) (int64, error) {
 	balanceKey := admission.BuildBalanceKey(tenantID, budgetRef)
 	if _, err := h.kvStore.GetKey(ctx, tenantID, balanceKey); err != nil {
-		if !errors.Is(err, store.ErrKeyNotFound) {
+		if !errors.Is(err, store.ErrNotFound) {
 			return 0, fmt.Errorf("read balance for budget %s: %w", budgetRef, err)
 		}
 		// Redis has no counter for this budget — lost to a flush or failover.
 		budget, err := h.store.GetBudget(ctx, tenantID, budgetRef)
-		if errors.Is(err, sql.ErrNoRows) {
-			// A policy outliving its budget: nothing to charge, the same skip
-			// the flag recompute path takes.
+		if errors.Is(err, store.ErrNotFound) {
 			return 0, nil
 		}
 		if err != nil {
 			return 0, fmt.Errorf("get budget %s: %w", budgetRef, err)
 		}
-		rebuilt, err := balance.RebuildBalance(ctx, h.store, h.kvStore, *budget)
-		if err != nil {
-			return 0, fmt.Errorf("rebuild balance for budget %s: %w", budgetRef, err)
+		rebuilt, rebuildErr := balance.RebuildBalance(ctx, h.store, h.kvStore, *budget)
+		if rebuildErr != nil {
+			return 0, fmt.Errorf("rebuild balance for budget %s: %w", budgetRef, rebuildErr)
 		}
 		return rebuilt, nil
 	}
@@ -377,7 +374,7 @@ func (h *EventsHandler) publishFlags(ctx context.Context, tenantID, eventID stri
 
 	for key, state := range states {
 		current, err := h.kvStore.GetKey(ctx, tenantID, key)
-		if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("read admission flag %s for event %s: %w", key, eventID, err)
 		}
 		if current == string(state) {

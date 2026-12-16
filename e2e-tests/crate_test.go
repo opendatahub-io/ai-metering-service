@@ -190,6 +190,31 @@ func TestAdmissionCrate_GroupFold(t *testing.T) {
 	expectCrate(t, at, crateIdentity{user: "bob", groups: []string{"data-science"}}, "allow")
 }
 
+func TestAdmissionCrate_GroupQualifiedByOrganization(t *testing.T) {
+	// With an organization on the identity the service writes the group flag
+	// as "{org}/{name}"; the crate must build the same key. A group whose
+	// literal name contains "/" is escaped, so it reads a different key.
+	at := newAdmissionTestForSubjects(t, "crate-group-org",
+		[]map[string]string{{"kind": "group", "name": "engineering"}},
+		budgetSpec{limit: 100},
+	)
+
+	at.ingestAs(t, "evt-crate-group-org-001", map[string]any{
+		"user": "alice", "groups": []string{"engineering"},
+		"organization": "research", "tenant": tenant,
+	}, 200) // cost 600 → balance -500
+
+	at.expectFlagForOrg(t, "group", "engineering", "research", "deny")
+	expectCrate(t, at, crateIdentity{
+		user: "alice", groups: []string{"engineering"}, organization: "research",
+	}, "deny")
+
+	// The same group name without the organization is a different key and has
+	// no flag; so does a literal "research/engineering" group name.
+	expectCrate(t, at, crateIdentity{user: "alice", groups: []string{"engineering"}}, "allow")
+	expectCrate(t, at, crateIdentity{user: "alice", groups: []string{"research/engineering"}}, "allow")
+}
+
 func TestAdmissionCrate_OrganizationFlag(t *testing.T) {
 	// The organization key segment is the full "organization" spelling; the
 	// crate must build the same key.

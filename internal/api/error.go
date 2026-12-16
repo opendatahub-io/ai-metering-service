@@ -32,6 +32,7 @@ const (
 	ErrCannotQueryUsage         = "cannot_query_usage"
 	ErrCannotDeleteUsage        = "cannot_delete_usage"
 	ErrInvalidGroupBy           = "invalid_group_by"
+	ErrInvalidGranularity       = "invalid_granularity"
 )
 
 type Error struct {

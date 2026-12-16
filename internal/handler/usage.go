@@ -26,6 +26,10 @@ func (h *UsageHandler) Query(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, qerr)
 		return
 	}
+	if err := validateGranularity(query.Granularity); err != nil {
+		c.JSON(http.StatusBadRequest, err)
+		return
+	}
 	if err := validateGroupBy(query.GroupBy); err != nil {
 		c.JSON(http.StatusBadRequest, err)
 		return
@@ -71,6 +75,10 @@ func (h *UsageHandler) QueryMe(c *gin.Context) {
 			c.JSON(http.StatusBadRequest, api.NewError(api.ErrInvalidGroupBy, "identity dimensions not allowed in /my/usage group_by"))
 			return
 		}
+	}
+	if err := validateGranularity(query.Granularity); err != nil {
+		c.JSON(http.StatusBadRequest, err)
+		return
 	}
 	if err := validateGroupBy(query.GroupBy); err != nil {
 		c.JSON(http.StatusBadRequest, err)
@@ -191,6 +199,17 @@ func validateOrderBy(orderBy, direction string) *api.Error {
 		return api.NewError(api.ErrBadRequest,
 			fmt.Sprintf("invalid direction %q: must be asc or desc", direction))
 	}
+}
+
+func validateGranularity(granularity string) *api.Error {
+	if granularity == "" {
+		return nil
+	}
+	if !api.AllowedGranularities[granularity] {
+		return api.NewError(api.ErrInvalidGranularity,
+			fmt.Sprintf("invalid granularity %q: must be one of total, minute, hour, day, week, month", granularity))
+	}
+	return nil
 }
 
 func buildUsageQuery(c *gin.Context) (*api.UsageQuery, *api.Error) {

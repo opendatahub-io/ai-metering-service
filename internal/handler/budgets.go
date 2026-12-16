@@ -112,7 +112,7 @@ func (h *BudgetsHandler) Delete(c *gin.Context) {
 				"budget is referenced by a budget policy; update or delete the policy first"))
 			return
 		}
-		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotDeleteBudget, "failed to delete budget"))
+		respondStoreError(c, err, api.ErrCannotDeleteBudget, "budget not found", "failed to delete budget")
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -132,9 +132,9 @@ func (h *BudgetsHandler) Utilization(c *gin.Context) {
 		return
 	}
 
-	u, err := balance.Utilization(c.Request.Context(), h.store, tenantID, *budget, time.Now().UTC())
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotGetBudget, err.Error()))
+	u, utilErr := balance.Utilization(c.Request.Context(), h.store, tenantID, *budget, time.Now().UTC())
+	if utilErr != nil {
+		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotGetBudget, utilErr.Error()))
 		return
 	}
 

@@ -15,8 +15,25 @@ const (
 	RangeCustom TimeRange = "custom"
 )
 const (
-	GranularityTotal = "total"
+	GranularityTotal  = "total"
+	GranularityMinute = "minute"
+	GranularityHour   = "hour"
+	GranularityDay    = "day"
+	GranularityWeek   = "week"
+	GranularityMonth  = "month"
 )
+
+// AllowedGranularities is the closed set of granularity values the usage
+// query accepts. The value is interpolated into the store's SQL
+// (date_trunc), so anything not in this set is a rejection, not a query.
+var AllowedGranularities = map[string]bool{
+	GranularityTotal:  true,
+	GranularityMinute: true,
+	GranularityHour:   true,
+	GranularityDay:    true,
+	GranularityWeek:   true,
+	GranularityMonth:  true,
+}
 
 type UsageQuery struct {
 	Range       TimeRange

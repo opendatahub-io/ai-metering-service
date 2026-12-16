@@ -2,7 +2,6 @@ package balance
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strconv"
@@ -67,7 +66,7 @@ func resolveFlagStates(ctx context.Context, s store.Store, kv store.KeyStore, te
 		var balance int64
 		balanceStr, err := kv.GetKey(ctx, tenantID, admission.BuildBalanceKey(tenantID, a.Policy.Spec.BudgetRef))
 		switch {
-		case errors.Is(err, store.ErrKeyNotFound):
+		case errors.Is(err, store.ErrNotFound):
 			// Redis has no balance state for this budget — lost to a flush
 			// or failover, with the periodic reconcile not yet caught up.
 			// Rebuild it from the ledger rather than skipping the budget's
@@ -76,22 +75,24 @@ func resolveFlagStates(ctx context.Context, s store.Store, kv store.KeyStore, te
 			// outliving its budget) keeps the skip behavior — it must not
 			// fail the whole recompute.
 			budget, err := s.GetBudget(ctx, tenantID, a.Policy.Spec.BudgetRef)
-			if errors.Is(err, sql.ErrNoRows) {
+			if errors.Is(err, store.ErrNotFound) {
 				continue
 			}
 			if err != nil {
 				return nil, fmt.Errorf("get budget %s: %w", a.Policy.Spec.BudgetRef, err)
 			}
-			balance, err = rebuildBalance(ctx, s, kv, *budget)
-			if err != nil {
-				return nil, fmt.Errorf("rebuild balance for budget %s: %w", a.Policy.Spec.BudgetRef, err)
+			var rebuildErr error
+			balance, rebuildErr = rebuildBalance(ctx, s, kv, *budget)
+			if rebuildErr != nil {
+				return nil, fmt.Errorf("rebuild balance for budget %s: %w", a.Policy.Spec.BudgetRef, rebuildErr)
 			}
 		case err != nil:
 			return nil, fmt.Errorf("read balance for budget %s: %w", a.Policy.Spec.BudgetRef, err)
 		default:
-			balance, err = strconv.ParseInt(balanceStr, 10, 64)
-			if err != nil {
-				return nil, fmt.Errorf("parse balance %q for budget %s: %w", balanceStr, a.Policy.Spec.BudgetRef, err)
+			var parseErr error
+			balance, parseErr = strconv.ParseInt(balanceStr, 10, 64)
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse balance %q for budget %s: %w", balanceStr, a.Policy.Spec.BudgetRef, parseErr)
 			}
 		}
 
@@ -109,7 +110,7 @@ func resolveFlagStates(ctx context.Context, s store.Store, kv store.KeyStore, te
 func writeFlagStates(ctx context.Context, kv store.KeyStore, tenantID string, states map[string]admission.State) error {
 	for key, state := range states {
 		current, err := kv.GetKey(ctx, tenantID, key)
-		if err != nil && !errors.Is(err, store.ErrKeyNotFound) {
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("read admission flag %s: %w", key, err)
 		}
 		if current == string(state) {

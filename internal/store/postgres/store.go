@@ -18,6 +18,26 @@ import (
 	"github.com/opendatahub-io/ai-metering-service/internal/store"
 )
 
+func wrapPGError(err error, message string) store.StoreError {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return store.NewErrNotFound(message)
+	}
+	return store.NewErrInternal(message, err)
+}
+
+func asStoreError(err error) store.StoreError {
+	if err == nil {
+		return nil
+	}
+	if serr, ok := err.(store.StoreError); ok {
+		return serr
+	}
+	return store.NewErrInternal(err.Error(), err)
+}
+
 type PGStore struct {
 	db *sql.DB
 }
@@ -28,13 +48,13 @@ func New(db *sql.DB) *PGStore {
 
 // Rates
 
-func (s *PGStore) ListRates(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.RateResource], error) {
+func (s *PGStore) ListRates(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.RateResource], store.StoreError) {
 	limit, offset := pgDefaults(pg)
 
 	var total int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM rates WHERE tenant_id = $1`, tenantID).Scan(&total); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list rates count", err)
 	}
 
 	rows, err := s.db.QueryContext(ctx,
@@ -42,7 +62,7 @@ func (s *PGStore) ListRates(ctx context.Context, tenantID string, pg store.Pagin
 		 FROM rates WHERE tenant_id = $1 ORDER BY name LIMIT $2 OFFSET $3`,
 		tenantID, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list rates", err)
 	}
 	defer rows.Close()
 
@@ -56,24 +76,24 @@ func (s *PGStore) ListRates(ctx context.Context, tenantID string, pg store.Pagin
 		items = append(items, *r)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list rates iteration", err)
 	}
 	return &api.Listing[api.RateResource]{
 		Limit: int64(limit), Offset: int64(offset), Total: total, Items: items,
 	}, nil
 }
 
-func (s *PGStore) GetRate(ctx context.Context, tenantID, id string) (*api.RateResource, error) {
+func (s *PGStore) GetRate(ctx context.Context, tenantID, id string) (*api.RateResource, store.StoreError) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, tenant_id, name, items, created_at, updated_at
 		 FROM rates WHERE tenant_id = $1 AND id = $2`, tenantID, id)
 	return scanRateResource(row)
 }
 
-func (s *PGStore) CreateRate(ctx context.Context, tenantID string, rate *api.Rate, actor string) (*api.RateResource, error) {
+func (s *PGStore) CreateRate(ctx context.Context, tenantID string, rate *api.Rate, actor string) (*api.RateResource, store.StoreError) {
 	items, err := json.Marshal(rate.Items)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal rate items", err)
 	}
 	res := &api.RateResource{Spec: *rate}
 	err = s.db.QueryRowContext(ctx,
@@ -83,16 +103,16 @@ func (s *PGStore) CreateRate(ctx context.Context, tenantID string, rate *api.Rat
 		tenantID, rate.Name, items, actor,
 	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("create rate", err)
 	}
 	res.Metadata.TenantID = tenantID
 	return res, nil
 }
 
-func (s *PGStore) UpdateRate(ctx context.Context, tenantID, id string, rate *api.Rate, actor string) (*api.RateResource, error) {
+func (s *PGStore) UpdateRate(ctx context.Context, tenantID, id string, rate *api.Rate, actor string) (*api.RateResource, store.StoreError) {
 	items, err := json.Marshal(rate.Items)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal rate items", err)
 	}
 	res := &api.RateResource{Spec: *rate}
 	err = s.db.QueryRowContext(ctx,
@@ -102,13 +122,13 @@ func (s *PGStore) UpdateRate(ctx context.Context, tenantID, id string, rate *api
 		rate.Name, items, actor, tenantID, id,
 	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy)
 	if err != nil {
-		return nil, err
+		return nil, wrapPGError(err, "rate not found")
 	}
 	res.Metadata.TenantID = tenantID
 	return res, nil
 }
 
-func (s *PGStore) DeleteRate(ctx context.Context, tenantID, id string) error {
+func (s *PGStore) DeleteRate(ctx context.Context, tenantID, id string) store.StoreError {
 	// A policy referencing this rate would fail policy resolution at ingest
 	// (FindPoliciesWithRates errors on an unresolved rate), turning every
 	// matching CloudEvent into a 500. Refuse the delete instead.
@@ -133,10 +153,13 @@ func (s *PGStore) DeleteRate(ctx context.Context, tenantID, id string) error {
 		 )
 		 SELECT (SELECT referenced FROM guard), (SELECT count(*) FROM deleted)`,
 		tenantID, id).Scan(&referenced, &deleted); err != nil {
-		return err
+		return store.NewErrInternal("delete rate", err)
 	}
 	if referenced {
-		return store.ErrInUse
+		return store.NewErrInUse("rate is referenced by a budget policy")
+	}
+	if deleted == 0 {
+		return store.NewErrNotFound("rate not found")
 	}
 	return nil
 }
@@ -153,14 +176,14 @@ func (s *PGStore) DeleteRate(ctx context.Context, tenantID, id string) error {
 // must reprice the catalog. The change-only WHERE keeps an unchanged file
 // from rewriting every row on restart; when the update is excluded no row
 // is returned, and the entry is reported as unchanged (nil, nil).
-func (s *PGStore) ApplyCatalogRate(ctx context.Context, rate *api.CatalogRate) (*api.ResourceCatalogRate, error) {
+func (s *PGStore) ApplyCatalogRate(ctx context.Context, rate *api.CatalogRate) (*api.ResourceCatalogRate, store.StoreError) {
 	resource, err := json.Marshal(rate.Resource)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal catalog rate resource", err)
 	}
 	costs, err := json.Marshal(rate.Costs)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal catalog rate costs", err)
 	}
 	res := &api.ResourceCatalogRate{Spec: *rate}
 	err = s.db.QueryRowContext(ctx,
@@ -176,19 +199,19 @@ func (s *PGStore) ApplyCatalogRate(ctx context.Context, rate *api.CatalogRate) (
 		return nil, nil // entry exists with these costs: nothing was written
 	}
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("apply catalog rate", err)
 	}
 	return res, nil
 }
 
-func (s *PGStore) ListCatalogRates(ctx context.Context, pg store.Pagination, provider, modelPrefix string) (*api.Listing[api.ResourceCatalogRate], error) {
+func (s *PGStore) ListCatalogRates(ctx context.Context, pg store.Pagination, provider, modelPrefix string) (*api.Listing[api.ResourceCatalogRate], store.StoreError) {
 	limit, offset := pgDefaults(pg)
 
 	where := ` WHERE ($1 = '' OR resource->>'provider' = $1) AND ($2 = '' OR resource->>'model' ILIKE $2 || '%')`
 	var total int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM resource_rates_catalog`+where, provider, modelPrefix).Scan(&total); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list catalog rates count", err)
 	}
 
 	rows, err := s.db.QueryContext(ctx,
@@ -196,7 +219,7 @@ func (s *PGStore) ListCatalogRates(ctx context.Context, pg store.Pagination, pro
 		 FROM resource_rates_catalog`+where+` ORDER BY resource->>'model', resource LIMIT $3 OFFSET $4`,
 		provider, modelPrefix, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list catalog rates", err)
 	}
 	defer rows.Close()
 
@@ -210,45 +233,45 @@ func (s *PGStore) ListCatalogRates(ctx context.Context, pg store.Pagination, pro
 		items = append(items, *b)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list catalog rates iteration", err)
 	}
 	return &api.Listing[api.ResourceCatalogRate]{
 		Limit: int64(limit), Offset: int64(offset), Total: total, Items: items,
 	}, nil
 }
 
-func (s *PGStore) GetCatalogRate(ctx context.Context, id string) (*api.ResourceCatalogRate, error) {
+func (s *PGStore) GetCatalogRate(ctx context.Context, id string) (*api.ResourceCatalogRate, store.StoreError) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, resource, costs, created_at, updated_at
 		 FROM resource_rates_catalog WHERE id = $1`, id)
 	return scanResourceRate(row)
 }
 
-func scanResourceRate(row interface{ Scan(dest ...any) error }) (*api.ResourceCatalogRate, error) {
+func scanResourceRate(row interface{ Scan(dest ...any) error }) (*api.ResourceCatalogRate, store.StoreError) {
 	var b api.ResourceCatalogRate
 	var resource, costs []byte
 	if err := row.Scan(&b.Metadata.ID, &resource, &costs,
 		&b.Metadata.CreatedAt, &b.Metadata.UpdatedAt); err != nil {
-		return nil, err
+		return nil, wrapPGError(err, "catalog rate not found")
 	}
 	if err := json.Unmarshal(resource, &b.Spec.Resource); err != nil {
-		return nil, fmt.Errorf("unmarshal resource rate resource: %w", err)
+		return nil, store.NewErrInternal("unmarshal catalog rate resource", err)
 	}
 	if err := json.Unmarshal(costs, &b.Spec.Costs); err != nil {
-		return nil, fmt.Errorf("unmarshal resource rate costs: %w", err)
+		return nil, store.NewErrInternal("unmarshal catalog rate costs", err)
 	}
 	return &b, nil
 }
 
 // Budgets
 
-func (s *PGStore) ListBudgets(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.BudgetResource], error) {
+func (s *PGStore) ListBudgets(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.BudgetResource], store.StoreError) {
 	limit, offset := pgDefaults(pg)
 
 	var total int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM budgets WHERE tenant_id = $1`, tenantID).Scan(&total); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list budgets count", err)
 	}
 
 	rows, err := s.db.QueryContext(ctx,
@@ -257,7 +280,7 @@ func (s *PGStore) ListBudgets(ctx context.Context, tenantID string, pg store.Pag
 		 FROM budgets WHERE tenant_id = $1 ORDER BY name LIMIT $2 OFFSET $3`,
 		tenantID, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list budgets", err)
 	}
 	defer rows.Close()
 
@@ -271,14 +294,14 @@ func (s *PGStore) ListBudgets(ctx context.Context, tenantID string, pg store.Pag
 		items = append(items, *b)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list budgets iteration", err)
 	}
 	return &api.Listing[api.BudgetResource]{
 		Limit: int64(limit), Offset: int64(offset), Total: total, Items: items,
 	}, nil
 }
 
-func (s *PGStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, error) {
+func (s *PGStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, store.StoreError) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, tenant_id, name, "limit", period_start, period_duration,
 		        renewal_type, max_carry, next_renewal_at, created_at, updated_at
@@ -289,13 +312,13 @@ func (s *PGStore) GetBudget(ctx context.Context, tenantID, id string) (*api.Budg
 // ListAllBudgets lists budgets across all tenants for the service-wide
 // loops (renewal, reconcile). Management APIs must use ListBudgets so
 // results stay tenant-scoped.
-func (s *PGStore) ListAllBudgets(ctx context.Context, pg store.Pagination) (*api.Listing[api.BudgetResource], error) {
+func (s *PGStore) ListAllBudgets(ctx context.Context, pg store.Pagination) (*api.Listing[api.BudgetResource], store.StoreError) {
 	limit, offset := pgDefaults(pg)
 
 	var total int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM budgets`).Scan(&total); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list all budgets count", err)
 	}
 
 	rows, err := s.db.QueryContext(ctx,
@@ -304,7 +327,7 @@ func (s *PGStore) ListAllBudgets(ctx context.Context, pg store.Pagination) (*api
 		 FROM budgets ORDER BY next_renewal_at LIMIT $1 OFFSET $2`,
 		limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list all budgets", err)
 	}
 	defer rows.Close()
 
@@ -318,7 +341,7 @@ func (s *PGStore) ListAllBudgets(ctx context.Context, pg store.Pagination) (*api
 		items = append(items, *b)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list all budgets iteration", err)
 	}
 	return &api.Listing[api.BudgetResource]{
 		Limit: int64(limit), Offset: int64(offset), Total: total, Items: items,
@@ -329,37 +352,36 @@ func (s *PGStore) CreateBudget(ctx context.Context,
 	tenantID string,
 	budget *api.Budget,
 	actor string,
-	callback func(res *api.BudgetResource) error) (*api.BudgetResource, error) {
+	callback func(res *api.BudgetResource) error) (*api.BudgetResource, store.StoreError) {
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("create budget tx", err)
 	}
 	defer tx.Rollback()
 
 	res := &api.BudgetResource{Spec: *budget}
-	nextRenewalAt, err := nextRenewalAt(budget.PeriodStart, budget.PeriodDuration)
-	if err != nil {
-		return nil, err
+	nra, nErr := nextRenewalAt(budget.PeriodStart, budget.PeriodDuration)
+	if nErr != nil {
+		return nil, nErr
 	}
-	err = tx.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`INSERT INTO budgets (tenant_id, name, "limit", period_start, period_duration, renewal_type, max_carry, next_renewal_at, created_by, updated_by)
 		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)
 		 RETURNING id, created_at, updated_at, created_by, updated_by`,
 		tenantID, budget.Name, budget.Limit, budget.PeriodStart,
-		budget.PeriodDuration, budget.RenewalType, budget.MaxCarry, nextRenewalAt, actor,
-	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy)
-	if err != nil {
-		return nil, err
+		budget.PeriodDuration, budget.RenewalType, budget.MaxCarry, nra, actor,
+	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy); err != nil {
+		return nil, store.NewErrInternal("create budget", err)
 	}
 	res.Metadata.TenantID = tenantID
 
 	if err := callback(res); err != nil {
-		return nil, err
+		return nil, asStoreError(err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("create budget commit", err)
 	}
 	return res, nil
 }
@@ -368,21 +390,21 @@ func (s *PGStore) UpdateBudget(ctx context.Context, tenantID,
 	id string,
 	budget *api.Budget,
 	actor string,
-	callback func(previousLimit int64, res *api.BudgetResource) error) (*api.BudgetResource, int64, error) {
+	callback func(previousLimit int64, res *api.BudgetResource) error) (*api.BudgetResource, int64, store.StoreError) {
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, 0, err
+		return nil, 0, store.NewErrInternal("update budget tx", err)
 	}
 	defer tx.Rollback()
 
 	res := &api.BudgetResource{Spec: *budget}
 	var previousLimit int64
-	nextRenewalAt, err := nextRenewalAt(budget.PeriodStart, budget.PeriodDuration)
-	if err != nil {
-		return nil, 0, err
+	nra, nErr := nextRenewalAt(budget.PeriodStart, budget.PeriodDuration)
+	if nErr != nil {
+		return nil, 0, nErr
 	}
-	err = tx.QueryRowContext(ctx,
+	if err := tx.QueryRowContext(ctx,
 		`WITH old AS (
 			SELECT "limit" FROM budgets WHERE tenant_id = $9 AND id = $10
 		)
@@ -391,27 +413,26 @@ func (s *PGStore) UpdateBudget(ctx context.Context, tenantID,
 		 WHERE tenant_id = $9 AND id = $10
 		 RETURNING id, created_at, updated_at, created_by, updated_by, (SELECT "limit" FROM old)`,
 		budget.Name, budget.Limit, budget.PeriodStart, budget.PeriodDuration,
-		budget.RenewalType, budget.MaxCarry, nextRenewalAt, actor, tenantID, id,
-	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy, &previousLimit)
-	if err != nil {
-		return nil, 0, err
+		budget.RenewalType, budget.MaxCarry, nra, actor, tenantID, id,
+	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy, &previousLimit); err != nil {
+		return nil, 0, wrapPGError(err, "budget not found")
 	}
 	res.Metadata.TenantID = tenantID
 
 	if err := callback(previousLimit, res); err != nil {
-		return nil, 0, err
+		return nil, 0, asStoreError(err)
 	}
 
 	if err := tx.Commit(); err != nil {
-		return nil, 0, err
+		return nil, 0, store.NewErrInternal("update budget commit", err)
 	}
 	return res, previousLimit, nil
 }
 
-func (s *PGStore) DeleteBudget(ctx context.Context, tenantID, id string, callback func() error) error {
+func (s *PGStore) DeleteBudget(ctx context.Context, tenantID, id string, callback func() error) store.StoreError {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return store.NewErrInternal("delete budget tx", err)
 	}
 	defer tx.Rollback()
 
@@ -438,28 +459,34 @@ func (s *PGStore) DeleteBudget(ctx context.Context, tenantID, id string, callbac
 		 )
 		 SELECT (SELECT referenced FROM guard), (SELECT count(*) FROM deleted)`,
 		tenantID, id).Scan(&referenced, &deleted); err != nil {
-		return err
+		return store.NewErrInternal("delete budget", err)
 	}
 	if referenced {
-		return store.ErrInUse
+		return store.NewErrInUse("budget is referenced by a budget policy")
+	}
+	if deleted == 0 {
+		return store.NewErrNotFound("budget not found")
 	}
 
 	if err := callback(); err != nil {
-		return err
+		return asStoreError(err)
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return store.NewErrInternal("delete budget commit", err)
+	}
+	return nil
 }
 
 // Budget Policies
 
-func (s *PGStore) ListBudgetPolicies(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.BudgetPolicyResource], error) {
+func (s *PGStore) ListBudgetPolicies(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.BudgetPolicyResource], store.StoreError) {
 	limit, offset := pgDefaults(pg)
 
 	var total int64
 	if err := s.db.QueryRowContext(ctx,
 		`SELECT count(*) FROM budget_policies WHERE tenant_id = $1`, tenantID).Scan(&total); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list budget policies count", err)
 	}
 
 	rows, err := s.db.QueryContext(ctx,
@@ -468,7 +495,7 @@ func (s *PGStore) ListBudgetPolicies(ctx context.Context, tenantID string, pg st
 		 FROM budget_policies WHERE tenant_id = $1 LIMIT $2 OFFSET $3`,
 		tenantID, limit, offset)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list budget policies", err)
 	}
 	defer rows.Close()
 
@@ -482,14 +509,14 @@ func (s *PGStore) ListBudgetPolicies(ctx context.Context, tenantID string, pg st
 		items = append(items, *p)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list budget policies iteration", err)
 	}
 	return &api.Listing[api.BudgetPolicyResource]{
 		Limit: int64(limit), Offset: int64(offset), Total: total, Items: items,
 	}, nil
 }
 
-func (s *PGStore) GetBudgetPolicy(ctx context.Context, tenantID, id string) (*api.BudgetPolicyResource, error) {
+func (s *PGStore) GetBudgetPolicy(ctx context.Context, tenantID, id string) (*api.BudgetPolicyResource, store.StoreError) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, tenant_id, budget_ref, rate_ref, subjects, overage,
 		        deduct_overage, created_at, updated_at
@@ -497,16 +524,16 @@ func (s *PGStore) GetBudgetPolicy(ctx context.Context, tenantID, id string) (*ap
 	return scanBudgetPolicyResource(row)
 }
 
-func (s *PGStore) CreateBudgetPolicy(ctx context.Context, tenantID string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, error) {
+func (s *PGStore) CreateBudgetPolicy(ctx context.Context, tenantID string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, store.StoreError) {
 	subjects, err := json.Marshal(policy.Subjects)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal policy subjects", err)
 	}
 	var overage []byte
 	if policy.Overage != nil {
 		overage, err = json.Marshal(policy.Overage)
 		if err != nil {
-			return nil, err
+			return nil, store.NewErrInternal("marshal policy overage", err)
 		}
 	}
 	res := &api.BudgetPolicyResource{Spec: *policy}
@@ -517,22 +544,22 @@ func (s *PGStore) CreateBudgetPolicy(ctx context.Context, tenantID string, polic
 		tenantID, policy.BudgetRef, policy.RateRef, subjects, overage, policy.DeductOverage, actor,
 	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("create budget policy", err)
 	}
 	res.Metadata.TenantID = tenantID
 	return res, nil
 }
 
-func (s *PGStore) UpdateBudgetPolicy(ctx context.Context, tenantID, id string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, error) {
+func (s *PGStore) UpdateBudgetPolicy(ctx context.Context, tenantID, id string, policy *api.BudgetPolicy, actor string) (*api.BudgetPolicyResource, store.StoreError) {
 	subjects, err := json.Marshal(policy.Subjects)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal policy subjects", err)
 	}
 	var overage []byte
 	if policy.Overage != nil {
 		overage, err = json.Marshal(policy.Overage)
 		if err != nil {
-			return nil, err
+			return nil, store.NewErrInternal("marshal policy overage", err)
 		}
 	}
 	res := &api.BudgetPolicyResource{Spec: *policy}
@@ -545,16 +572,18 @@ func (s *PGStore) UpdateBudgetPolicy(ctx context.Context, tenantID, id string, p
 		policy.DeductOverage, actor, tenantID, id,
 	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy)
 	if err != nil {
-		return nil, err
+		return nil, wrapPGError(err, "budget policy not found")
 	}
 	res.Metadata.TenantID = tenantID
 	return res, nil
 }
 
-func (s *PGStore) DeleteBudgetPolicy(ctx context.Context, tenantID, id string) error {
-	_, err := s.db.ExecContext(ctx,
-		`DELETE FROM budget_policies WHERE tenant_id = $1 AND id = $2`, tenantID, id)
-	return err
+func (s *PGStore) DeleteBudgetPolicy(ctx context.Context, tenantID, id string) store.StoreError {
+	if _, err := s.db.ExecContext(ctx,
+		`DELETE FROM budget_policies WHERE tenant_id = $1 AND id = $2`, tenantID, id); err != nil {
+		return store.NewErrInternal("delete budget policy", err)
+	}
+	return nil
 }
 
 // Policy resolution
@@ -564,7 +593,7 @@ func (s *PGStore) DeleteBudgetPolicy(ctx context.Context, tenantID, id string) e
 // no per-policy GetRate query. The LEFT JOIN keeps a policy whose rate was
 // deleted visible (NULL items) — surfaced as an error below, mirroring the
 // old per-policy GetRate failure instead of silently dropping the policy.
-func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, error) {
+func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	// Build JSONB containment conditions for each identity dimension.
 	// subjects @> '[{"kind":"user","name":"alice"}]'::jsonb
 	conditions := []string{}
@@ -633,7 +662,7 @@ func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, id
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("find policies with rates", err)
 	}
 	defer rows.Close()
 
@@ -646,43 +675,46 @@ func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, id
 			&subjectsJSON, &overageJSON, &p.Spec.DeductOverage,
 			&p.Metadata.CreatedAt, &p.Metadata.UpdatedAt, &itemsJSON,
 			&overageItemsJSON); err != nil {
-			return nil, err
+			return nil, store.NewErrInternal("scan policy with rates", err)
 		}
 		if err := json.Unmarshal(subjectsJSON, &p.Spec.Subjects); err != nil {
-			return nil, err
+			return nil, store.NewErrInternal("unmarshal policy subjects", err)
 		}
 		if len(overageJSON) > 0 {
 			p.Spec.Overage = &api.OverageSpec{}
 			if err := json.Unmarshal(overageJSON, p.Spec.Overage); err != nil {
-				return nil, err
+				return nil, store.NewErrInternal("unmarshal policy overage", err)
 			}
 		}
 		if itemsJSON == nil {
-			return nil, fmt.Errorf("get rate %s: rate does not resolve", p.Spec.RateRef)
+			return nil, store.NewErrInternal("rate does not resolve")
 		}
 		var items []api.RateItem
 		if err := json.Unmarshal(itemsJSON, &items); err != nil {
-			return nil, fmt.Errorf("unmarshal rate %s items: %w", p.Spec.RateRef, err)
+			return nil, store.NewErrInternal("unmarshal rate items", err)
 		}
 		entry := store.PolicyWithRates{Policy: p, Items: items}
 		if overageItemsJSON != nil {
 			if err := json.Unmarshal(overageItemsJSON, &entry.OverageItems); err != nil {
-				return nil, fmt.Errorf("unmarshal overage rate items: %w", err)
+				return nil, store.NewErrInternal("unmarshal overage rate items", err)
 			}
 		}
 		resolved = append(resolved, entry)
 	}
-	return resolved, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, store.NewErrInternal("find policies with rates iteration", err)
+	}
+	return resolved, nil
 }
 
-func (s *PGStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, error) {
+func (s *PGStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, store.StoreError) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, tenant_id, budget_ref, rate_ref, subjects, overage,
 		        deduct_overage, created_at, updated_at
 		 FROM budget_policies WHERE tenant_id = $1 AND budget_ref = $2`,
 		tenantID, budgetID)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("find policies for budget", err)
 	}
 	defer rows.Close()
 
@@ -694,7 +726,10 @@ func (s *PGStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID 
 		}
 		policies = append(policies, *p)
 	}
-	return policies, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, store.NewErrInternal("find policies for budget iteration", err)
+	}
+	return policies, nil
 }
 
 // Renewal
@@ -703,10 +738,10 @@ func (s *PGStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID 
 // duration past the anchor. When the anchor is in the past the boundary may
 // already be behind `now`; that is fine — the renewal loop treats a due
 // budget as catch-up and advances it to the current period in one step.
-func nextRenewalAt(periodStart time.Time, periodDuration string) (time.Time, error) {
+func nextRenewalAt(periodStart time.Time, periodDuration string) (time.Time, store.StoreError) {
 	d, err := period.Parse(periodDuration)
 	if err != nil {
-		return time.Time{}, err
+		return time.Time{}, store.NewErrInternal("parse period duration", err)
 	}
 	return d.AddTo(periodStart), nil
 }
@@ -718,7 +753,7 @@ func nextRenewalAt(periodStart time.Time, periodDuration string) (time.Time, err
 // budget locked by a slow pod is skipped (and picked up by a later sweep)
 // rather than blocking. The renewal callback's writes precede the claim's
 // commit — see store.RenewalFunc for the crash semantics.
-func (s *PGStore) RenewDueBudgets(ctx context.Context, now time.Time, limit int, fn store.RenewalFunc) (int, error) {
+func (s *PGStore) RenewDueBudgets(ctx context.Context, now time.Time, limit int, fn store.RenewalFunc) (int, store.StoreError) {
 	if limit <= 0 {
 		limit = 100
 	}
@@ -727,20 +762,20 @@ func (s *PGStore) RenewDueBudgets(ctx context.Context, now time.Time, limit int,
 		`SELECT id FROM budgets WHERE next_renewal_at <= $1 ORDER BY next_renewal_at LIMIT $2`,
 		now, limit)
 	if err != nil {
-		return 0, err
+		return 0, store.NewErrInternal("list due budgets", err)
 	}
 	var ids []string
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {
 			rows.Close()
-			return 0, err
+			return 0, store.NewErrInternal("scan due budget id", err)
 		}
 		ids = append(ids, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return 0, err
+		return 0, store.NewErrInternal("list due budgets iteration", err)
 	}
 	rows.Close()
 
@@ -757,10 +792,10 @@ func (s *PGStore) RenewDueBudgets(ctx context.Context, now time.Time, limit int,
 
 // renewBudget claims and renews one due budget. It returns 0 (not an
 // error) when another pod holds the row or renewed it in the meantime.
-func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn store.RenewalFunc) (int, error) {
+func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn store.RenewalFunc) (int, store.StoreError) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return 0, err
+		return 0, store.NewErrInternal("renew budget tx", err)
 	}
 	defer tx.Rollback()
 
@@ -768,13 +803,13 @@ func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn 
 		`SELECT id, tenant_id, name, "limit", period_start, period_duration,
 		        renewal_type, max_carry, next_renewal_at, created_at, updated_at
 		 FROM budgets WHERE id = $1 FOR UPDATE SKIP LOCKED`, id)
-	budget, err := scanBudgetResource(row)
-	if errors.Is(err, sql.ErrNoRows) {
+	budget, serr := scanBudgetResource(row)
+	if errors.Is(serr, store.ErrNotFound) {
 		// Locked by another pod mid-renewal: leave it to that pod.
 		return 0, nil
 	}
-	if err != nil {
-		return 0, err
+	if serr != nil {
+		return 0, serr
 	}
 	if budget.Spec.NextRenewalAt.After(now) {
 		// Renewed (or re-anchored by an update) between the candidate list
@@ -784,11 +819,11 @@ func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn 
 
 	d, err := period.Parse(budget.Spec.PeriodDuration)
 	if err != nil {
-		return 0, fmt.Errorf("budget %s: %w", budget.Metadata.ID, err)
+		return 0, store.NewErrInternal("parse budget period duration", err)
 	}
 	window, err := period.WindowAt(budget.Spec.PeriodStart, d, now)
 	if err != nil {
-		return 0, fmt.Errorf("budget %s: %w", budget.Metadata.ID, err)
+		return 0, store.NewErrInternal("compute budget period window", err)
 	}
 
 	// The completed period's spend, from the ledger. Computed inside the
@@ -797,10 +832,10 @@ func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn 
 	// lost from the balance by the refill SET). The ledger stays
 	// authoritative and reconcile rebuilds the balance from it — the same
 	// class of accepted drift as out-of-order flag writes.
-	prevSpent, err := sumBudgetCharges(ctx, tx, budget.Metadata.TenantID, budget.Metadata.ID,
+	prevSpent, prevErr := sumBudgetCharges(ctx, tx, budget.Metadata.TenantID, budget.Metadata.ID,
 		window.PrevStart, window.CurrentStart)
-	if err != nil {
-		return 0, err
+	if prevErr != nil {
+		return 0, prevErr
 	}
 
 	// Charges already accrued in the new period before this renewal
@@ -809,10 +844,10 @@ func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn 
 	// counter. A charge committed here whose DECRBY lands after the refill
 	// is subtracted twice — the mirror of the accepted drift above, in the
 	// fail-closed direction, corrected by the next reconcile.
-	currentSpent, err := sumBudgetCharges(ctx, tx, budget.Metadata.TenantID, budget.Metadata.ID,
+	currentSpent, curErr := sumBudgetCharges(ctx, tx, budget.Metadata.TenantID, budget.Metadata.ID,
 		window.CurrentStart, now)
-	if err != nil {
-		return 0, err
+	if curErr != nil {
+		return 0, curErr
 	}
 
 	if err := fn(ctx, &store.BudgetRenewal{
@@ -822,16 +857,16 @@ func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn 
 		PrevSpent:       prevSpent,
 		CurrentSpent:    currentSpent,
 	}); err != nil {
-		return 0, err
+		return 0, asStoreError(err)
 	}
 
 	if _, err := tx.ExecContext(ctx,
 		`UPDATE budgets SET next_renewal_at = $2, updated_at = now() WHERE id = $1`,
 		budget.Metadata.ID, window.NextEnd); err != nil {
-		return 0, err
+		return 0, store.NewErrInternal("advance budget renewal", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, store.NewErrInternal("renew budget commit", err)
 	}
 	return 1, nil
 }
@@ -843,14 +878,14 @@ func (s *PGStore) renewBudget(ctx context.Context, now time.Time, id string, fn 
 // ingest — can lift that flag; bounding the query would strand those
 // identities. At single-cluster scale the distinct pairs per budget are
 // bounded by the tenant's active users times resources.
-func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]store.ChargeTarget, error) {
+func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]store.ChargeTarget, store.StoreError) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT DISTINCT u.identity, u.resource
 		 FROM usage u JOIN usage_charges c ON c.usage_id = u.id
 		 WHERE u.tenant_id = $1 AND c.budget_ref = $2`,
 		tenantID, budgetID)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("list charge targets", err)
 	}
 	defer rows.Close()
 
@@ -858,14 +893,14 @@ func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID stri
 	for rows.Next() {
 		var identityJSON, resourceJSON []byte
 		if err := rows.Scan(&identityJSON, &resourceJSON); err != nil {
-			return nil, err
+			return nil, store.NewErrInternal("scan charge target", err)
 		}
 		var target store.ChargeTarget
 		if err := json.Unmarshal(identityJSON, &target.Identity); err != nil {
-			return nil, fmt.Errorf("parse identity for budget %s: %w", budgetID, err)
+			return nil, store.NewErrInternal("unmarshal charge target identity", err)
 		}
 		if err := json.Unmarshal(resourceJSON, &target.Resource); err != nil {
-			return nil, fmt.Errorf("parse resource for budget %s: %w", budgetID, err)
+			return nil, store.NewErrInternal("unmarshal charge target resource", err)
 		}
 		// The ledger's identity carries user, groups, and organization; the
 		// tenant is the record's scope, not part of the stored JSON, but
@@ -873,7 +908,10 @@ func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID stri
 		target.Identity.Tenant = tenantID
 		targets = append(targets, target)
 	}
-	return targets, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, store.NewErrInternal("list charge targets iteration", err)
+	}
+	return targets, nil
 }
 
 // Usage
@@ -888,18 +926,18 @@ func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID stri
 // DO NOTHING exactly like conflicts against previously settled rows.
 // RETURNING budget_ref reports exactly the newly-settled charges: the
 // caller decrements balances and recomputes flags for those alone.
-func (s *PGStore) SettleUsage(ctx context.Context, record *store.UsageRecord, charges []store.UsageCharge) ([]string, error) {
+func (s *PGStore) SettleUsage(ctx context.Context, record *store.UsageRecord, charges []store.UsageCharge) ([]string, store.StoreError) {
 	identity, err := json.Marshal(record.Identity)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal usage identity", err)
 	}
 	resource, err := json.Marshal(record.Resource)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal usage resource", err)
 	}
 	usage, err := json.Marshal(record.Usage)
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("marshal usage", err)
 	}
 	// A nil attribute map marshals to JSON null, which the NOT NULL column
 	// rejects — normalize to the empty object, the same value events
@@ -907,7 +945,7 @@ func (s *PGStore) SettleUsage(ctx context.Context, record *store.UsageRecord, ch
 	attributes := []byte("{}")
 	if record.Attributes != nil {
 		if attributes, err = json.Marshal(record.Attributes); err != nil {
-			return nil, err
+			return nil, store.NewErrInternal("marshal usage attributes", err)
 		}
 	}
 
@@ -923,7 +961,7 @@ func (s *PGStore) SettleUsage(ctx context.Context, record *store.UsageRecord, ch
 		if charge.BUCostBreakdown != nil {
 			b, err := json.Marshal(charge.BUCostBreakdown)
 			if err != nil {
-				return nil, err
+				return nil, store.NewErrInternal("marshal charge breakdown", err)
 			}
 			breakdowns[i] = string(b)
 		}
@@ -945,7 +983,7 @@ func (s *PGStore) SettleUsage(ctx context.Context, record *store.UsageRecord, ch
 		record.TenantID, record.EventID, record.RequestID, record.Timestamp,
 		identity, resource, usage, attributes, pq.Array(refs), pq.Array(rateRefs), pq.Array(costs), pq.Array(breakdowns))
 	if err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("settle usage", err)
 	}
 	defer rows.Close()
 
@@ -953,11 +991,14 @@ func (s *PGStore) SettleUsage(ctx context.Context, record *store.UsageRecord, ch
 	for rows.Next() {
 		var ref string
 		if err := rows.Scan(&ref); err != nil {
-			return nil, err
+			return nil, store.NewErrInternal("scan settled charge", err)
 		}
 		settled = append(settled, ref)
 	}
-	return settled, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, store.NewErrInternal("settle usage iteration", err)
+	}
+	return settled, nil
 }
 
 // percentileCol is one requested percentile of the per-request bu_cost
@@ -965,6 +1006,18 @@ func (s *PGStore) SettleUsage(ctx context.Context, record *store.UsageRecord, ch
 type percentileCol struct {
 	name string
 	q    float64
+}
+
+// granularityBucket maps each allowed granularity to its constant SQL
+// date_trunc expression. The user-provided value selects a map entry
+// rather than being interpolated, so it never reaches the SQL string.
+var granularityBucket = map[string]string{
+	api.GranularityTotal:  "",
+	api.GranularityMinute: `date_trunc('minute', "timestamp")`,
+	api.GranularityHour:   `date_trunc('hour', "timestamp")`,
+	api.GranularityDay:    `date_trunc('day', "timestamp")`,
+	api.GranularityWeek:   `date_trunc('week', "timestamp")`,
+	api.GranularityMonth:  `date_trunc('month', "timestamp")`,
 }
 
 // usageQueryPlan is the derived form of a usage query: the resolved time
@@ -989,7 +1042,7 @@ type usageQueryPlan struct {
 // shape, and percentiles. The percentile names are handler-validated
 // against api.PercentileQuantiles and re-checked here (they become quoted
 // identifiers in the SQL).
-func buildUsageQueryPlan(query *api.UsageQuery) (*usageQueryPlan, error) {
+func buildUsageQueryPlan(query *api.UsageQuery) (*usageQueryPlan, store.StoreError) {
 	from, to, err := resolveTimeRange(query)
 	if err != nil {
 		return nil, err
@@ -999,9 +1052,9 @@ func buildUsageQueryPlan(query *api.UsageQuery) (*usageQueryPlan, error) {
 	if granularity == "" {
 		granularity = api.GranularityTotal
 	}
-	var bucketExpr string
-	if granularity != api.GranularityTotal {
-		bucketExpr = fmt.Sprintf(`date_trunc('%s', "timestamp")`, granularity)
+	bucketExpr, ok := granularityBucket[granularity]
+	if !ok {
+		return nil, store.NewErrInternal(fmt.Sprintf("unsupported granularity %q", granularity))
 	}
 
 	// The budget dimension changes the join shape. Without it, the inner
@@ -1027,7 +1080,7 @@ func buildUsageQueryPlan(query *api.UsageQuery) (*usageQueryPlan, error) {
 		for _, name := range strings.Split(query.Percentiles, ",") {
 			q, ok := api.PercentileQuantiles[name]
 			if !ok {
-				return nil, fmt.Errorf("invalid percentile %q", name)
+				return nil, store.NewErrInternal("invalid percentile")
 			}
 			percentileCols = append(percentileCols, percentileCol{name: name, q: q})
 		}
@@ -1189,7 +1242,14 @@ func (p *usageQueryPlan) orderClause() string {
 		if p.direction == "asc" {
 			direction = "ASC"
 		}
-		metric := p.orderBy + " " + direction
+		// orderMetricSQL maps handler-validated metric names to constant SQL
+		// identifiers so the user value never reaches the query string.
+		orderMetricSQL := map[string]string{"bu_cost": "bu_cost", "requests": "requests"}
+		col := orderMetricSQL[p.orderBy]
+		if col == "" {
+			col = "bu_cost"
+		}
+		metric := col + " " + direction
 		if p.bucketExpr != "" {
 			// outerGroup[0] is the bucket; keep it first.
 			dims := strings.Join(outerGroup[1:], ", ")
@@ -1208,7 +1268,7 @@ func (p *usageQueryPlan) orderClause() string {
 // scanUsageBuckets decodes result rows into buckets: the bucket timestamp,
 // the dimension values, the metrics, the untruncated total, and the
 // percentile columns — in the exact order outerSelect emits them.
-func scanUsageBuckets(rows *sql.Rows, p *usageQueryPlan) ([]api.UsageBucket, int64, error) {
+func scanUsageBuckets(rows *sql.Rows, p *usageQueryPlan) ([]api.UsageBucket, int64, store.StoreError) {
 	// Initialized non-nil: an empty result marshals as [], never null —
 	// the ADR's "data array is always returned".
 	data := make([]api.UsageBucket, 0)
@@ -1234,7 +1294,7 @@ func scanUsageBuckets(rows *sql.Rows, p *usageQueryPlan) ([]api.UsageBucket, int
 		}
 
 		if err := rows.Scan(scanArgs...); err != nil {
-			return nil, 0, err
+			return nil, 0, store.NewErrInternal("scan usage bucket", err)
 		}
 		if len(p.percentileCols) > 0 {
 			b.Percentiles = make(map[string]float64, len(p.percentileCols))
@@ -1255,14 +1315,14 @@ func scanUsageBuckets(rows *sql.Rows, p *usageQueryPlan) ([]api.UsageBucket, int
 			b.Dimensions[dim] = *scanArgs[dimOffset+i].(*string)
 		}
 		if err := json.Unmarshal(usageJSON, &b.Usage); err != nil {
-			return nil, 0, err
+			return nil, 0, store.NewErrInternal("unmarshal usage bucket", err)
 		}
 		// The breakdown is absent (not {}) when the group aggregated only
 		// unmetered events — omitempty keeps the field out of the response.
 		if len(breakdownJSON) > 0 {
 			var breakdown map[string]int64
 			if err := json.Unmarshal(breakdownJSON, &breakdown); err != nil {
-				return nil, 0, err
+				return nil, 0, store.NewErrInternal("unmarshal usage breakdown", err)
 			}
 			if len(breakdown) > 0 {
 				b.BUCostBreakdown = breakdown
@@ -1271,12 +1331,12 @@ func scanUsageBuckets(rows *sql.Rows, p *usageQueryPlan) ([]api.UsageBucket, int
 		data = append(data, b)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, 0, err
+		return nil, 0, store.NewErrInternal("query usage iteration", err)
 	}
 	return data, total, nil
 }
 
-func (s *PGStore) QueryUsage(ctx context.Context, tenantID string, query *api.UsageQuery) (*api.UsageResult, error) {
+func (s *PGStore) QueryUsage(ctx context.Context, tenantID string, query *api.UsageQuery) (*api.UsageResult, store.StoreError) {
 	plan, err := buildUsageQueryPlan(query)
 	if err != nil {
 		return nil, err
@@ -1305,15 +1365,15 @@ func (s *PGStore) QueryUsage(ctx context.Context, tenantID string, query *api.Us
 		q += fmt.Sprintf(" OFFSET %d", plan.offset)
 	}
 
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
+	rows, qErr := s.db.QueryContext(ctx, q, args...)
+	if qErr != nil {
+		return nil, store.NewErrInternal("query usage", err)
 	}
 	defer rows.Close()
 
-	data, total, err := scanUsageBuckets(rows, plan)
-	if err != nil {
-		return nil, err
+	data, total, scanErr := scanUsageBuckets(rows, plan)
+	if scanErr != nil {
+		return nil, scanErr
 	}
 
 	// groupBy nil (flat query) would marshal as null — [] instead.
@@ -1330,12 +1390,16 @@ func (s *PGStore) QueryUsage(ctx context.Context, tenantID string, query *api.Us
 	}, nil
 }
 
-func (s *PGStore) DeleteAllUsage(ctx context.Context, tenantID string) (int64, error) {
+func (s *PGStore) DeleteAllUsage(ctx context.Context, tenantID string) (int64, store.StoreError) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM usage WHERE tenant_id = $1`, tenantID)
 	if err != nil {
-		return 0, err
+		return 0, store.NewErrInternal("delete all usage", err)
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, store.NewErrInternal("delete all usage rows affected", err)
+	}
+	return n, nil
 }
 
 // helpers
@@ -1353,76 +1417,80 @@ type querier interface {
 
 // sumBudgetCharges sums a budget's ledger charges for usage events whose
 // timestamp falls in the half-open window [from, to).
-func sumBudgetCharges(ctx context.Context, q querier, tenantID, budgetID string, from, to time.Time) (int64, error) {
+func sumBudgetCharges(ctx context.Context, q querier, tenantID, budgetID string, from, to time.Time) (int64, store.StoreError) {
 	var sum int64
-	err := q.QueryRowContext(ctx,
+	if err := q.QueryRowContext(ctx,
 		`SELECT COALESCE(sum(c.bu_cost), 0)
 		 FROM usage_charges c JOIN usage u ON u.id = c.usage_id
 		 WHERE u.tenant_id = $1 AND c.budget_ref = $2
 		   AND u."timestamp" >= $3 AND u."timestamp" < $4`,
-		tenantID, budgetID, from, to).Scan(&sum)
-	return sum, err
+		tenantID, budgetID, from, to).Scan(&sum); err != nil {
+		return 0, store.NewErrInternal("sum budget charges", err)
+	}
+	return sum, nil
 }
 
 // SumBudgetCharges implements store.Store.
-func (s *PGStore) SumBudgetCharges(ctx context.Context, tenantID, budgetID string, from, to time.Time) (int64, error) {
+func (s *PGStore) SumBudgetCharges(ctx context.Context, tenantID, budgetID string, from, to time.Time) (int64, store.StoreError) {
 	return sumBudgetCharges(ctx, s.db, tenantID, budgetID, from, to)
 }
 
 // SumBudgetChargesForUser implements store.Store: the same window as
 // SumBudgetCharges, narrowed to one user's events.
-func (s *PGStore) SumBudgetChargesForUser(ctx context.Context, tenantID, budgetID, user string, from, to time.Time) (int64, error) {
+func (s *PGStore) SumBudgetChargesForUser(ctx context.Context, tenantID, budgetID, user string, from, to time.Time) (int64, store.StoreError) {
 	var sum int64
-	err := s.db.QueryRowContext(ctx,
+	if err := s.db.QueryRowContext(ctx,
 		`SELECT COALESCE(sum(c.bu_cost), 0)
 		 FROM usage_charges c JOIN usage u ON u.id = c.usage_id
 		 WHERE u.tenant_id = $1 AND c.budget_ref = $2
 		   AND u."timestamp" >= $3 AND u."timestamp" < $4
 		   AND u.identity->>'user' = $5`,
-		tenantID, budgetID, from, to, user).Scan(&sum)
-	return sum, err
+		tenantID, budgetID, from, to, user).Scan(&sum); err != nil {
+		return 0, store.NewErrInternal("sum budget charges for user", err)
+	}
+	return sum, nil
 }
 
-func scanRateResource(s scanner) (*api.RateResource, error) {
+func scanRateResource(s scanner) (*api.RateResource, store.StoreError) {
 	var r api.RateResource
 	var itemsJSON []byte
 	if err := s.Scan(&r.Metadata.ID, &r.Metadata.TenantID, &r.Spec.Name,
 		&itemsJSON, &r.Metadata.CreatedAt, &r.Metadata.UpdatedAt); err != nil {
-		return nil, err
+		return nil, wrapPGError(err, "rate not found")
 	}
 	if err := json.Unmarshal(itemsJSON, &r.Spec.Items); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("unmarshal rate items", err)
 	}
 	return &r, nil
 }
 
-func scanBudgetResource(s scanner) (*api.BudgetResource, error) {
+func scanBudgetResource(s scanner) (*api.BudgetResource, store.StoreError) {
 	var b api.BudgetResource
 	if err := s.Scan(&b.Metadata.ID, &b.Metadata.TenantID, &b.Spec.Name,
 		&b.Spec.Limit, &b.Spec.PeriodStart, &b.Spec.PeriodDuration,
 		&b.Spec.RenewalType, &b.Spec.MaxCarry, &b.Spec.NextRenewalAt,
 		&b.Metadata.CreatedAt, &b.Metadata.UpdatedAt); err != nil {
-		return nil, err
+		return nil, wrapPGError(err, "budget not found")
 	}
 	return &b, nil
 }
 
-func scanBudgetPolicyResource(s scanner) (*api.BudgetPolicyResource, error) {
+func scanBudgetPolicyResource(s scanner) (*api.BudgetPolicyResource, store.StoreError) {
 	var p api.BudgetPolicyResource
 	var subjectsJSON, overageJSON []byte
 	if err := s.Scan(&p.Metadata.ID, &p.Metadata.TenantID,
 		&p.Spec.BudgetRef, &p.Spec.RateRef,
 		&subjectsJSON, &overageJSON, &p.Spec.DeductOverage,
 		&p.Metadata.CreatedAt, &p.Metadata.UpdatedAt); err != nil {
-		return nil, err
+		return nil, wrapPGError(err, "budget policy not found")
 	}
 	if err := json.Unmarshal(subjectsJSON, &p.Spec.Subjects); err != nil {
-		return nil, err
+		return nil, store.NewErrInternal("unmarshal policy subjects", err)
 	}
 	if len(overageJSON) > 0 {
 		p.Spec.Overage = &api.OverageSpec{}
 		if err := json.Unmarshal(overageJSON, p.Spec.Overage); err != nil {
-			return nil, err
+			return nil, store.NewErrInternal("unmarshal policy overage", err)
 		}
 	}
 	return &p, nil
@@ -1473,7 +1541,7 @@ func pgDefaults(pg store.Pagination) (int, int) {
 	return limit, offset
 }
 
-func resolveTimeRange(query *api.UsageQuery) (time.Time, time.Time, error) {
+func resolveTimeRange(query *api.UsageQuery) (time.Time, time.Time, store.StoreError) {
 	now := time.Now().UTC()
 	to := now
 
@@ -1481,12 +1549,12 @@ func resolveTimeRange(query *api.UsageQuery) (time.Time, time.Time, error) {
 	case api.RangeCustom:
 		from, err := time.Parse("2006-01-02", query.From)
 		if err != nil {
-			return time.Time{}, time.Time{}, fmt.Errorf("invalid from date: %w", err)
+			return time.Time{}, time.Time{}, store.NewErrInternal("invalid from date", err)
 		}
 		if query.To != "" {
 			t, err := time.Parse("2006-01-02", query.To)
 			if err != nil {
-				return time.Time{}, time.Time{}, fmt.Errorf("invalid to date: %w", err)
+				return time.Time{}, time.Time{}, store.NewErrInternal("invalid to date", err)
 			}
 			to = t.Add(24*time.Hour - time.Nanosecond)
 		}
@@ -1511,6 +1579,6 @@ func resolveTimeRange(query *api.UsageQuery) (time.Time, time.Time, error) {
 	case api.RangeYTD:
 		return time.Date(now.Year(), 1, 1, 0, 0, 0, 0, time.UTC), to, nil
 	default:
-		return time.Time{}, time.Time{}, fmt.Errorf("unknown range: %s", query.Range)
+		return time.Time{}, time.Time{}, store.NewErrInternal("unknown range")
 	}
 }

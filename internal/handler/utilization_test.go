@@ -3,7 +3,6 @@ package handler
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -24,31 +23,31 @@ type utilizationStore struct {
 	userCharge int64
 }
 
-func (s *utilizationStore) ListBudgets(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.BudgetResource], error) {
+func (s *utilizationStore) ListBudgets(ctx context.Context, tenantID string, pg store.Pagination) (*api.Listing[api.BudgetResource], store.StoreError) {
 	return s.listing, nil
 }
 
-func (s *utilizationStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, error) {
+func (s *utilizationStore) GetBudget(ctx context.Context, tenantID, id string) (*api.BudgetResource, store.StoreError) {
 	b, ok := s.budgets[id]
 	if !ok {
-		return nil, fmt.Errorf("not found")
+		return nil, store.NewErrNotFound("not found")
 	}
 	return b, nil
 }
 
-func (s *utilizationStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, error) {
+func (s *utilizationStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	return s.policies, nil
 }
 
-func (s *utilizationStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, error) {
+func (s *utilizationStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, store.StoreError) {
 	return s.byBudget, nil
 }
 
-func (s *utilizationStore) SumBudgetCharges(ctx context.Context, tenantID, budgetID string, from, to time.Time) (int64, error) {
+func (s *utilizationStore) SumBudgetCharges(ctx context.Context, tenantID, budgetID string, from, to time.Time) (int64, store.StoreError) {
 	return s.charges, nil
 }
 
-func (s *utilizationStore) SumBudgetChargesForUser(ctx context.Context, tenantID, budgetID, user string, from, to time.Time) (int64, error) {
+func (s *utilizationStore) SumBudgetChargesForUser(ctx context.Context, tenantID, budgetID, user string, from, to time.Time) (int64, store.StoreError) {
 	return s.userCharge, nil
 }
 

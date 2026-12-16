@@ -19,12 +19,12 @@ type fakeStore struct {
 	rates    map[string]*api.RateResource
 }
 
-func (f *fakeStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, error) {
+func (f *fakeStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	var resolved []store.PolicyWithRates
 	for _, policy := range f.policies {
 		rate, ok := f.rates[policy.Spec.RateRef]
 		if !ok {
-			return nil, fmt.Errorf("get rate %s: rate does not resolve", policy.Spec.RateRef)
+			return nil, store.NewErrInternal(fmt.Sprintf("rate %s does not resolve", policy.Spec.RateRef))
 		}
 		entry := store.PolicyWithRates{Policy: policy, Items: rate.Spec.Items}
 		if policy.Spec.Overage != nil && policy.Spec.Overage.RateRef != "" {
@@ -37,24 +37,27 @@ func (f *fakeStore) FindPoliciesWithRates(ctx context.Context, tenantID string, 
 	return resolved, nil
 }
 
-// fakeKVStore implements store.KeyStore for testing overage rate selection.
 type fakeKVStore struct {
 	balances map[string]int64
 }
 
-func (f *fakeKVStore) SetKey(ctx context.Context, tenantID, key, value string) error { return nil }
-func (f *fakeKVStore) DeleteKey(ctx context.Context, tenantID, key string) error     { return nil }
-func (f *fakeKVStore) DecrKey(ctx context.Context, tenantID, key string, value int64) (int64, error) {
+func (f *fakeKVStore) SetKey(ctx context.Context, tenantID, key, value string) store.StoreError {
+	return nil
+}
+func (f *fakeKVStore) DeleteKey(ctx context.Context, tenantID, key string) store.StoreError {
+	return nil
+}
+func (f *fakeKVStore) DecrKey(ctx context.Context, tenantID, key string, value int64) (int64, store.StoreError) {
 	return 0, nil
 }
-func (f *fakeKVStore) GetKey(ctx context.Context, tenantID, key string) (string, error) {
+func (f *fakeKVStore) GetKey(ctx context.Context, tenantID, key string) (string, store.StoreError) {
 	if f.balances == nil {
-		return "", store.ErrKeyNotFound
+		return "", store.NewErrNotFound("key not found")
 	}
 	if v, ok := f.balances[key]; ok {
 		return fmt.Sprintf("%d", v), nil
 	}
-	return "", store.ErrKeyNotFound
+	return "", store.NewErrNotFound("key not found")
 }
 
 func policy(id, budgetRef, rateRef string, subjects ...api.Subject) api.BudgetPolicyResource {
@@ -497,6 +500,33 @@ func TestMatchSubjects_AllKinds(t *testing.T) {
 		if subject != want[i] {
 			t.Errorf("matched[%d]: expected %+v, got %+v", i, want[i], subject)
 		}
+	}
+}
+
+// Group subjects may be org-qualified ("org/name", the first "/" is the
+// separator) or plain ("name", matching any organization). Identity group
+// names are names, not patterns: a literal "research/eng" group never matches
+// a qualified subject, because the subject's slash always reads as
+// qualification.
+func TestMatchSubjects_QualifiedGroups(t *testing.T) {
+	qualified := api.Subject{Kind: api.SubjectKindGroup, Name: "research/eng"}
+	otherOrg := api.Subject{Kind: api.SubjectKindGroup, Name: "other/eng"}
+	plain := api.Subject{Kind: api.SubjectKindGroup, Name: "eng"}
+
+	withOrg := api.Identity{Groups: []string{"eng"}, Organization: "research", Tenant: "acme-corp"}
+	if got := MatchSubjects([]api.Subject{qualified, otherOrg, plain}, withOrg); len(got) != 2 ||
+		got[0] != qualified || got[1] != plain {
+		t.Fatalf("org research/eng: expected the qualified and the plain subject, got %+v", got)
+	}
+
+	noOrg := api.Identity{Groups: []string{"eng"}, Tenant: "acme-corp"}
+	if got := MatchSubjects([]api.Subject{qualified, plain}, noOrg); len(got) != 1 || got[0] != plain {
+		t.Fatalf("no organization: expected the plain subject only, got %+v", got)
+	}
+
+	literalSlash := api.Identity{Groups: []string{"research/eng"}, Tenant: "acme-corp"}
+	if got := MatchSubjects([]api.Subject{qualified, plain}, literalSlash); len(got) != 0 {
+		t.Fatalf("literal-slash group name must not match either subject, got %+v", got)
 	}
 }
 

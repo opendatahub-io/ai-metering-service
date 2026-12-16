@@ -11,12 +11,13 @@
 //!   --url redis://localhost:6379 \
 //!   --tenant acme-corp \
 //!   [--user alice] [--group engineering]... [--org research] \
+//!   [--subject subscription=sub-123] \
 //!   --resource model=claude-sonnet-5-5 [--resource provider=anthropic]
 //! ```
 
 use std::collections::HashMap;
 
-use metering_admission::{AdmissionClient, AdmissionResult, Identity, Resource};
+use metering_admission::{AdmissionClient, AdmissionResult, Identity, Resource, Subject};
 
 fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
     *i += 1;
@@ -26,24 +27,27 @@ fn next_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, Stri
 #[tokio::main]
 async fn main() -> Result<(), String> {
     let mut url = None;
-    let mut user = String::new();
-    let mut groups: Vec<String> = Vec::new();
-    let mut organization = None;
+    let mut subjects: Vec<Subject> = Vec::new();
     let mut tenant = String::new();
     let mut resource: HashMap<String, String> = HashMap::new();
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < args.len() {
-        // i points at the flag; next_value advances it onto the value, and
-        // the increment below moves past it.
         let flag = args[i].clone();
         match flag.as_str() {
             "--url" => url = Some(next_value(&args, &mut i, &flag)?),
             "--tenant" => tenant = next_value(&args, &mut i, &flag)?,
-            "--user" => user = next_value(&args, &mut i, &flag)?,
-            "--group" => groups.push(next_value(&args, &mut i, &flag)?),
-            "--org" => organization = Some(next_value(&args, &mut i, &flag)?),
+            "--user" => subjects.push(Subject { kind: "user".into(), id: next_value(&args, &mut i, &flag)? }),
+            "--group" => subjects.push(Subject { kind: "group".into(), id: next_value(&args, &mut i, &flag)? }),
+            "--org" => subjects.push(Subject { kind: "organization".into(), id: next_value(&args, &mut i, &flag)? }),
+            "--subject" => {
+                let pair = next_value(&args, &mut i, &flag)?;
+                let (kind, id) = pair
+                    .split_once('=')
+                    .ok_or_else(|| format!("--subject expects kind=id, got {pair}"))?;
+                subjects.push(Subject { kind: kind.to_string(), id: id.to_string() });
+            },
             "--resource" => {
                 let pair = next_value(&args, &mut i, &flag)?;
                 let (key, value) = pair
@@ -64,12 +68,7 @@ async fn main() -> Result<(), String> {
         return Err("at least one --resource k=v is required".to_string());
     }
 
-    let identity = Identity {
-        user,
-        groups,
-        organization,
-        tenant,
-    };
+    let identity = Identity { tenant, subjects };
     let resource: Resource<'_> = resource.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
 
     let client = AdmissionClient::new(url).await.map_err(|e| e.to_string())?;
