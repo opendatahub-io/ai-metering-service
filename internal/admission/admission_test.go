@@ -230,3 +230,27 @@ func TestBuildAdmitKeys_NoUser(t *testing.T) {
 		t.Fatalf("expected 1 group key, got %d", len(keys.Groups))
 	}
 }
+
+func TestBuildUserBalanceKey(t *testing.T) {
+	key := BuildUserBalanceKey("acme-corp", "budget-1", "alice")
+	want := "ai-metering:acme-corp:balance:budget-1:user:alice"
+	if key != want {
+		t.Errorf("BuildUserBalanceKey = %q, want %q", key, want)
+	}
+}
+
+func TestBuildUserBalanceKey_DifferentUsersGetDifferentKeys(t *testing.T) {
+	k1 := BuildUserBalanceKey("acme-corp", "budget-1", "alice")
+	k2 := BuildUserBalanceKey("acme-corp", "budget-1", "bob")
+	if k1 == k2 {
+		t.Error("different users must produce different balance keys")
+	}
+}
+
+func TestBuildBalanceKey_SharedIsPrefix(t *testing.T) {
+	shared := BuildBalanceKey("acme-corp", "budget-1")
+	perUser := BuildUserBalanceKey("acme-corp", "budget-1", "alice")
+	if shared == perUser {
+		t.Error("shared and per-user keys must differ")
+	}
+}

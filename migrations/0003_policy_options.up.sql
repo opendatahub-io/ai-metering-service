@@ -1,0 +1,1 @@
+ALTER TABLE budget_policies ADD COLUMN IF NOT EXISTS options JSONB;

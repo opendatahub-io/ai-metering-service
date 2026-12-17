@@ -38,15 +38,27 @@ async fn main() -> Result<(), String> {
         match flag.as_str() {
             "--url" => url = Some(next_value(&args, &mut i, &flag)?),
             "--tenant" => tenant = next_value(&args, &mut i, &flag)?,
-            "--user" => subjects.push(Subject { kind: "user".into(), id: next_value(&args, &mut i, &flag)? }),
-            "--group" => subjects.push(Subject { kind: "group".into(), id: next_value(&args, &mut i, &flag)? }),
-            "--org" => subjects.push(Subject { kind: "organization".into(), id: next_value(&args, &mut i, &flag)? }),
+            "--user" => subjects.push(Subject {
+                kind: "user".into(),
+                id: next_value(&args, &mut i, &flag)?,
+            }),
+            "--group" => subjects.push(Subject {
+                kind: "group".into(),
+                id: next_value(&args, &mut i, &flag)?,
+            }),
+            "--org" => subjects.push(Subject {
+                kind: "organization".into(),
+                id: next_value(&args, &mut i, &flag)?,
+            }),
             "--subject" => {
                 let pair = next_value(&args, &mut i, &flag)?;
                 let (kind, id) = pair
                     .split_once('=')
                     .ok_or_else(|| format!("--subject expects kind=id, got {pair}"))?;
-                subjects.push(Subject { kind: kind.to_string(), id: id.to_string() });
+                subjects.push(Subject {
+                    kind: kind.to_string(),
+                    id: id.to_string(),
+                });
             },
             "--resource" => {
                 let pair = next_value(&args, &mut i, &flag)?;

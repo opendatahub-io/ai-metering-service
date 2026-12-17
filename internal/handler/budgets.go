@@ -2,6 +2,7 @@ package handler
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"time"
@@ -88,7 +89,8 @@ func (h *BudgetsHandler) Update(c *gin.Context) {
 			// create callback: the Redis writes precede the commit, so a
 			// crash rolls the claim back rather than leaving the new
 			// balance behind an uncommitted spec.
-			return balance.Rebuild(c.Request.Context(), h.store, h.kvStore, *res)
+			_, err := balance.Rebuild(c.Request.Context(), h.store, h.kvStore, *res)
+			return err
 		})
 	if err != nil {
 		respondStoreError(c, err, api.ErrCannotUpdateBudget, "budget not found", "failed to update budget")
@@ -101,10 +103,33 @@ func (h *BudgetsHandler) Update(c *gin.Context) {
 func (h *BudgetsHandler) Delete(c *gin.Context) {
 	tenantID := getTenantID(c)
 	budgetID := c.Param("id")
+	// Collect users with per-user balance keys before the budget row is
+	// deleted. The charge targets live in the usage tables and survive the
+	// budget delete.
+	targets, listErr := h.store.ListChargeTargets(c.Request.Context(), tenantID, budgetID)
+	if listErr != nil {
+		respondStoreError(c, listErr, api.ErrCannotDeleteBudget, "budget not found", "failed to delete budget")
+		return
+	}
 	err := h.store.DeleteBudget(c.Request.Context(), tenantID, budgetID,
 		func() error {
 			balanceKey := admission.BuildBalanceKey(tenantID, budgetID)
-			return h.kvStore.DeleteKey(c.Request.Context(), tenantID, balanceKey)
+			if err := h.kvStore.DeleteKey(c.Request.Context(), tenantID, balanceKey); err != nil {
+				return err
+			}
+			seen := make(map[string]bool)
+			for _, t := range targets {
+				user := t.Identity.User
+				if user == "" || seen[user] {
+					continue
+				}
+				seen[user] = true
+				userKey := admission.BuildUserBalanceKey(tenantID, budgetID, user)
+				if err := h.kvStore.DeleteKey(c.Request.Context(), tenantID, userKey); err != nil {
+					return fmt.Errorf("delete user balance key for %s: %w", user, err)
+				}
+			}
+			return nil
 		})
 	if err != nil {
 		if errors.Is(err, store.ErrInUse) {

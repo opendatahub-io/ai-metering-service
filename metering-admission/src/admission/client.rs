@@ -77,10 +77,12 @@ impl AdmissionClient {
             if let Some(v) = value {
                 match AdmissionResult::from_value(v) {
                     Some(r) => result = result.most_restrictive(r),
-                    None => return Err(AdmissionError::CorruptState {
-                        key: key.clone(),
-                        value: v.clone(),
-                    }),
+                    None => {
+                        return Err(AdmissionError::CorruptState {
+                            key: key.clone(),
+                            value: v.clone(),
+                        })
+                    },
                 }
             }
         }
@@ -111,10 +113,22 @@ mod tests {
         Identity {
             tenant: "acme-corp".to_string(),
             subjects: vec![
-                Subject { kind: "user".into(), id: "alice".into() },
-                Subject { kind: "group".into(), id: "engineering".into() },
-                Subject { kind: "group".into(), id: "ml-team".into() },
-                Subject { kind: "organization".into(), id: "research".into() },
+                Subject {
+                    kind: "user".into(),
+                    id: "alice".into(),
+                },
+                Subject {
+                    kind: "group".into(),
+                    id: "engineering".into(),
+                },
+                Subject {
+                    kind: "group".into(),
+                    id: "ml-team".into(),
+                },
+                Subject {
+                    kind: "organization".into(),
+                    id: "research".into(),
+                },
             ],
         }
     }

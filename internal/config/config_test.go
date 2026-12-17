@@ -76,6 +76,9 @@ renewal:
 	if cfg.Renewal.Interval.String() != "5s" {
 		t.Errorf("renewal interval = %s, want 5s", cfg.Renewal.Interval)
 	}
+	if cfg.Reconcile.Interval.String() != "0s" {
+		t.Errorf("reconcile interval = %s, want 0s (default)", cfg.Reconcile.Interval)
+	}
 }
 
 // The deployment shape AGO renders splits non-secret config and secrets into

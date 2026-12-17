@@ -8,11 +8,11 @@ import (
 )
 
 type HealthHandler struct {
-	renewer *balance.Renewer
+	sweeper *balance.Sweeper
 }
 
-func NewHealthHandler(renewer *balance.Renewer) *HealthHandler {
-	return &HealthHandler{renewer: renewer}
+func NewHealthHandler(sweeper *balance.Sweeper) *HealthHandler {
+	return &HealthHandler{sweeper: sweeper}
 }
 
 // Health reports service liveness, including the renewal loops' last-pass
@@ -27,16 +27,16 @@ func (h *HealthHandler) Health(c *gin.Context) {
 		"status":  "ok",
 		"service": "MeteringService",
 	}
-	if h.renewer != nil {
-		sweep := h.renewer.Status()
-		reconcile := h.renewer.LastReconcile()
+	if h.sweeper != nil {
+		sweep := h.sweeper.Status()
+		reconcile := h.sweeper.LastReconcile()
 		renewalStatus := gin.H{
 			"last_sweep_at":      sweep.At,
 			"renewed":            sweep.Renewed,
-			"interval":           h.renewer.Interval().String(),
+			"interval":           h.sweeper.RenewalInterval().String(),
 			"last_reconcile_at":  reconcile.At,
 			"reconciled":         reconcile.Reconciled,
-			"reconcile_interval": h.renewer.ReconcileInterval().String(),
+			"reconcile_interval": h.sweeper.ReconcileInterval().String(),
 		}
 		if sweep.Err != "" {
 			renewalStatus["error"] = sweep.Err

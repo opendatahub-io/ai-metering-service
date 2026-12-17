@@ -139,6 +139,49 @@ make test-e2e   # e2e tests (requires the service, PostgreSQL, and Redis to be u
 > of the test binary's cache key — a plain `go test ./e2e-tests/` can replay a
 > stale cached result and print a pass without sending any requests.
 
+## Deployment
+
+`deploy/` holds the service's own manifests, laid out the way `praxis-extproc`
+is so a controller can vendor and render them:
+
+```
+deploy/
+  base/                 ServiceAccount, Deployment, Service, ConfigMap
+  overlays/odh/         the deployable entrypoint: base + networking + monitoring
+```
+
+They carry no namespace and a placeholder image (`metering-service:dev`): the
+AI Gateway Operator vendors this tree at a pinned commit, supplies the
+namespace, substitutes the image, and reconciles the objects. This repository
+is the source of truth for how the service is deployed; the operator does not
+carry a second copy.
+
+The ODH overlay adds the two cluster-integration resources that do not belong
+in a portable base: a NetworkPolicy, and a ServiceMonitor carrying the
+`monitoring.opendatahub.io/scrape` label.
+
+The policy allows TCP 8080 from the gateway namespace — every tenant's
+Gateway and its Praxis deployment land there, so one namespace-scoped rule
+covers all tenants without listing gateway names — and from the monitoring
+namespaces for scraping. It covers both the API calls and the CloudEvent
+ingest, because the Praxis pod also runs the OTEL Collector and posts usage
+directly rather than through the gateway.
+
+Kubelet probes reach `/health` from the node rather than a namespace, so on a
+CNI that applies policy to node→pod traffic the node subnet must be allowed
+too; the policy carries the commented rule and the reason.
+
+Rendering locally:
+
+```bash
+kustomize build deploy/overlays/odh
+```
+
+Credentials come from the `metering-db-config` and `metering-redis-config`
+Secrets, mounted alongside the ConfigMap into `/etc/metering` and merged by
+the loader; both are optional, so a deployment without them starts with the
+database and Redis URLs unset.
+
 ## Architecture
 
 ```

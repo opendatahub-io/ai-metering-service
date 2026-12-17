@@ -55,8 +55,12 @@ func ResolveApplicable(ctx context.Context, s store.Store, tenantID string, iden
 		}
 
 		keys := make([]string, 0)
-		for _, subject := range MatchSubjects(policy.Spec.Subjects, identity) {
-			keys = append(keys, admission.BuildAdmissionKey(tenantID, subject, resource, identity.Organization))
+		if policy.Spec.EffectiveAllocation() == api.AllocationUser && identity.User != "" {
+			keys = append(keys, admission.BuildAdmissionKey(tenantID, api.Subject{Kind: api.SubjectKindUser, Name: identity.User}, resource, identity.Organization))
+		} else {
+			for _, subject := range MatchSubjects(policy.Spec.Subjects, identity) {
+				keys = append(keys, admission.BuildAdmissionKey(tenantID, subject, resource, identity.Organization))
+			}
 		}
 
 		a := Applicable{
@@ -107,6 +111,9 @@ func ResolveCharges(ctx context.Context, s store.Store, kv store.KeyStore, tenan
 
 		if a.OverageRateItem != nil {
 			balanceKey := admission.BuildBalanceKey(tenantID, a.Policy.Spec.BudgetRef)
+			if a.Policy.Spec.EffectiveAllocation() == api.AllocationUser && identity.User != "" {
+				balanceKey = admission.BuildUserBalanceKey(tenantID, a.Policy.Spec.BudgetRef, identity.User)
+			}
 			if raw, err := kv.GetKey(ctx, tenantID, balanceKey); err == nil {
 				bal, _ := strconv.ParseInt(raw, 10, 64)
 				if admission.StateForBalance(bal, a.Policy.Spec.Overage) == admission.StateOver {

@@ -127,12 +127,40 @@ type BudgetResource struct {
 	Spec     Budget   `json:"spec"`
 }
 
+// Allocation modes for BudgetPolicy: how the budget's limit is distributed
+// across the subjects the policy targets.
+const (
+	// AllocationShared is the default: one balance counter per budget,
+	// shared by all identities the policy matches.
+	AllocationShared = "shared"
+	// AllocationUser creates a per-user balance counter under the budget,
+	// giving each user their own individual cap equal to the budget's limit.
+	AllocationUser = "user"
+)
+
 type BudgetPolicy struct {
-	BudgetRef     string       `json:"budget_ref"`
-	RateRef       string       `json:"rate_ref"`
-	Subjects      []Subject    `json:"subjects"`
-	Overage       *OverageSpec `json:"overage,omitempty"`
-	DeductOverage bool         `json:"deduct_overage"`
+	BudgetRef     string         `json:"budget_ref"`
+	RateRef       string         `json:"rate_ref"`
+	Subjects      []Subject      `json:"subjects"`
+	Overage       *OverageSpec   `json:"overage,omitempty"`
+	DeductOverage bool           `json:"deduct_overage"`
+	Options       *PolicyOptions `json:"options,omitempty"`
+}
+
+// EffectiveAllocation returns the allocation mode in effect: AllocationShared
+// when Options is nil or Allocation is empty.
+func (p *BudgetPolicy) EffectiveAllocation() string {
+	if p.Options != nil && p.Options.Allocation != "" {
+		return p.Options.Allocation
+	}
+	return AllocationShared
+}
+
+// PolicyOptions holds optional behavioral settings for a budget policy,
+// stored as a JSONB column so new knobs can be added without schema
+// migrations.
+type PolicyOptions struct {
+	Allocation string `json:"allocation,omitempty"`
 }
 
 type BudgetPolicyResource struct {

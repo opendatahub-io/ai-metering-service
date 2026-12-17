@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/opendatahub-io/ai-metering-service/internal/admission"
 	"github.com/opendatahub-io/ai-metering-service/internal/api"
+	"github.com/opendatahub-io/ai-metering-service/internal/config"
 	"github.com/opendatahub-io/ai-metering-service/internal/store"
 )
 
@@ -70,6 +72,10 @@ func (s *policyStore) ListChargeTargets(ctx context.Context, tenantID, budgetID 
 	return s.targets, nil
 }
 
+func (s *policyStore) ListChargeTargetsInWindow(_ context.Context, _, _ string, _, _ time.Time) ([]store.ChargeTarget, store.StoreError) {
+	return s.targets, nil
+}
+
 func (s *policyStore) FindPoliciesWithRates(ctx context.Context, tenantID string, identity api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	return s.applicable, nil
 }
@@ -90,7 +96,7 @@ func submitPolicy(t *testing.T, ps *policyStore, method, path string, policy api
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	h := NewBudgetPoliciesHandler(ps, nil)
+	h := NewBudgetPoliciesHandler(ps, nil, &config.Config{})
 	router.POST("/policies", RequireTenant(), h.Create)
 	router.PUT("/policies/:id", RequireTenant(), h.Update)
 
@@ -200,7 +206,7 @@ func TestUpdatePolicyExcludesSelf(t *testing.T) {
 func policyDeleteRouter(ps *policyStore, kv store.KeyStore) *gin.Engine {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	h := NewBudgetPoliciesHandler(ps, kv)
+	h := NewBudgetPoliciesHandler(ps, kv, &config.Config{})
 	router.DELETE("/policies/:id", RequireTenant(), h.Delete)
 	return router
 }
@@ -243,7 +249,7 @@ func TestUpdatePolicyBudgetRefChangeRecomputesFlags(t *testing.T) {
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	h := NewBudgetPoliciesHandler(ps, kv)
+	h := NewBudgetPoliciesHandler(ps, kv, &config.Config{})
 	router.PUT("/policies/:id", RequireTenant(), h.Update)
 	body, err := json.Marshal(api.BudgetPolicy{BudgetRef: "b2", RateRef: "r1", Subjects: []api.Subject{subject}})
 	if err != nil {
@@ -336,7 +342,7 @@ func TestBudgetPolicyGet_MapsStoreErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			gin.SetMode(gin.TestMode)
 			router := gin.New()
-			router.GET("/policies/:id", RequireTenant(), NewBudgetPoliciesHandler(&policyStore{getPolicyErr: tc.err}, nil).Get)
+			router.GET("/policies/:id", RequireTenant(), NewBudgetPoliciesHandler(&policyStore{getPolicyErr: tc.err}, nil, &config.Config{}).Get)
 			req := httptest.NewRequest(http.MethodGet, "/policies/p1", nil)
 			req.Header.Set("X-Tenant", "acme-corp")
 			rec := httptest.NewRecorder()
@@ -383,7 +389,7 @@ func TestBudgetPolicyDelete_StoreFailureIs500(t *testing.T) {
 	}
 }
 
-func TestBudgetPolicyDelete_RecomputeFailureKeepsRow(t *testing.T) {
+func TestBudgetPolicyDelete_RecomputeFailureStillDeletesRow(t *testing.T) {
 	ps := &policyStore{
 		policy: &api.BudgetPolicyResource{
 			Metadata: api.Metadata{ID: "p1"},
@@ -392,40 +398,152 @@ func TestBudgetPolicyDelete_RecomputeFailureKeepsRow(t *testing.T) {
 		listTargetsErr: store.NewErrInternal("redis timeout"),
 	}
 	code := deletePolicy(t, ps, &budgetKV{keys: map[string]string{}}, "p1")
-	if code != http.StatusInternalServerError {
-		t.Fatalf("status = %d, want %d", code, http.StatusInternalServerError)
+	if code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", code, http.StatusNoContent)
 	}
-	if ps.deleted {
-		t.Fatal("policy row was deleted despite recompute failure")
+	if !ps.deleted {
+		t.Fatal("policy row was not deleted")
 	}
 }
 
-func TestBudgetPolicyDelete_RetryAfterRecomputeFailure(t *testing.T) {
-	kv := &budgetKV{keys: map[string]string{}}
+// Deleting a user-allocation policy must clear the user-scoped admission keys
+// it produced. The recompute runs after the row is deleted so resolveFlagStates
+// no longer sees the policy and correctly identifies its keys as orphaned.
+func TestDeleteUserAllocationPolicyClearsUserAdmissionKeys(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	userKey := admission.BuildAdmissionKey("acme-corp", api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	kv := &budgetKV{keys: map[string]string{userKey: "deny"}}
 	ps := &policyStore{
 		policy: &api.BudgetPolicyResource{
 			Metadata: api.Metadata{ID: "p1"},
-			Spec:     api.BudgetPolicy{BudgetRef: "b1", RateRef: "r1", Subjects: []api.Subject{subj(api.SubjectKindUser, "alice")}},
+			Spec: api.BudgetPolicy{
+				BudgetRef: "b1", RateRef: "r1",
+				Subjects: []api.Subject{subj(api.SubjectKindGroup, "eng")},
+				Options:  &api.PolicyOptions{Allocation: "user"},
+			},
 		},
-		listTargetsErr: store.NewErrInternal("redis timeout"),
+		targets: []store.ChargeTarget{{Identity: api.Identity{User: "alice"}, Resource: resource}},
 	}
 
-	// First attempt: recompute fails, row must survive.
-	code := deletePolicy(t, ps, kv, "p1")
-	if code != http.StatusInternalServerError {
-		t.Fatalf("first attempt: status = %d, want %d", code, http.StatusInternalServerError)
-	}
-	if ps.deleted {
-		t.Fatal("first attempt: row deleted despite recompute failure")
-	}
-
-	// Second attempt: recompute succeeds, row is deleted.
-	ps.listTargetsErr = nil
-	code = deletePolicy(t, ps, kv, "p1")
-	if code != http.StatusNoContent {
-		t.Fatalf("retry: status = %d, want %d", code, http.StatusNoContent)
+	if code := deletePolicy(t, ps, kv, "p1"); code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", code, http.StatusNoContent)
 	}
 	if !ps.deleted {
-		t.Fatal("retry: row not deleted after successful recompute")
+		t.Fatal("policy row was not deleted")
+	}
+	if _, ok := kv.keys[userKey]; ok {
+		t.Fatalf("orphaned user admission key %s was not cleared", userKey)
+	}
+}
+
+// Switching a policy from shared to user allocation is a key-shape change:
+// the group-level admission keys the old allocation produced must be dropped,
+// even though the subjects haven't changed.
+func TestUpdatePolicySharedToUserDropsGroupKeys(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	groupSubject := subj(api.SubjectKindGroup, "eng")
+	groupKey := admission.BuildAdmissionKey("acme-corp", groupSubject, resource, "")
+	userKey := admission.BuildAdmissionKey("acme-corp", api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	kv := &budgetKV{keys: map[string]string{
+		groupKey: "deny",
+		admission.BuildBalanceKey("acme-corp", "b1"):              "100",
+		admission.BuildUserBalanceKey("acme-corp", "b1", "alice"): "100",
+	}}
+	ps := &policyStore{
+		policy: &api.BudgetPolicyResource{
+			Metadata: api.Metadata{ID: "p1"},
+			Spec: api.BudgetPolicy{
+				BudgetRef: "b1", RateRef: "r1",
+				Subjects: []api.Subject{groupSubject},
+			},
+		},
+		targets: []store.ChargeTarget{{Identity: api.Identity{User: "alice", Groups: []string{"eng"}}, Resource: resource}},
+		applicable: []store.PolicyWithRates{{
+			Policy: api.BudgetPolicyResource{
+				Spec: api.BudgetPolicy{
+					BudgetRef: "b1",
+					Subjects:  []api.Subject{groupSubject},
+					Options:   &api.PolicyOptions{Allocation: "user"},
+				},
+			},
+			Items: []api.RateItem{{Resource: resource, Costs: map[string]int64{"input_tokens": 1}}},
+		}},
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	h := NewBudgetPoliciesHandler(ps, kv, &config.Config{})
+	router.PUT("/policies/:id", RequireTenant(), h.Update)
+	body, err := json.Marshal(api.BudgetPolicy{
+		BudgetRef: "b1", RateRef: "r1",
+		Subjects: []api.Subject{groupSubject},
+		Options:  &api.PolicyOptions{Allocation: "user"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPut, "/policies/p1", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant", "acme-corp")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if _, ok := kv.keys[groupKey]; ok {
+		t.Fatalf("stale group-level key %s not deleted after shared→user switch", groupKey)
+	}
+	if got := kv.keys[userKey]; got != "allow" {
+		t.Fatalf("user admission key = %q, want allow", got)
+	}
+}
+
+func TestCreatePolicyAcceptsValidAllocation(t *testing.T) {
+	ps := &policyStore{}
+	for _, alloc := range []string{"shared", "user"} {
+		p := api.BudgetPolicy{
+			BudgetRef: "b1", RateRef: "r1",
+			Subjects: []api.Subject{subj(api.SubjectKindGroup, "eng")},
+			Options:  &api.PolicyOptions{Allocation: alloc},
+		}
+		if code := submitPolicy(t, ps, http.MethodPost, "/policies", p); code != http.StatusCreated {
+			t.Errorf("allocation %q: status = %d, want %d", alloc, code, http.StatusCreated)
+		}
+	}
+}
+
+func TestCreatePolicyRejectsInvalidAllocation(t *testing.T) {
+	ps := &policyStore{}
+	p := api.BudgetPolicy{
+		BudgetRef: "b1", RateRef: "r1",
+		Subjects: []api.Subject{subj(api.SubjectKindGroup, "eng")},
+		Options:  &api.PolicyOptions{Allocation: "bogus"},
+	}
+	if code := submitPolicy(t, ps, http.MethodPost, "/policies", p); code != http.StatusBadRequest {
+		t.Errorf("status = %d, want %d (invalid allocation)", code, http.StatusBadRequest)
+	}
+}
+
+func TestCreatePolicyAcceptsNilOptions(t *testing.T) {
+	ps := &policyStore{}
+	p := api.BudgetPolicy{
+		BudgetRef: "b1", RateRef: "r1",
+		Subjects: []api.Subject{subj(api.SubjectKindUser, "alice")},
+	}
+	if code := submitPolicy(t, ps, http.MethodPost, "/policies", p); code != http.StatusCreated {
+		t.Errorf("status = %d, want %d (nil options)", code, http.StatusCreated)
+	}
+}
+
+func TestCreatePolicyAcceptsEmptyAllocation(t *testing.T) {
+	ps := &policyStore{}
+	p := api.BudgetPolicy{
+		BudgetRef: "b1", RateRef: "r1",
+		Subjects: []api.Subject{subj(api.SubjectKindUser, "alice")},
+		Options:  &api.PolicyOptions{},
+	}
+	if code := submitPolicy(t, ps, http.MethodPost, "/policies", p); code != http.StatusCreated {
+		t.Errorf("status = %d, want %d (empty allocation)", code, http.StatusCreated)
 	}
 }

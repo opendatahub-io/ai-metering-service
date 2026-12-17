@@ -129,6 +129,9 @@ type Store interface {
 	// charged against a budget — the inputs for recomputing the admission
 	// flags a renewal affects.
 	ListChargeTargets(ctx context.Context, tenantID, budgetID string) ([]ChargeTarget, StoreError)
+	// ListChargeTargetsInWindow returns the distinct (identity, resource) pairs
+	// charged against a budget within the half-open window [from, to).
+	ListChargeTargetsInWindow(ctx context.Context, tenantID, budgetID string, from, to time.Time) ([]ChargeTarget, StoreError)
 	// SumBudgetCharges returns the BU charged to a budget for usage events
 	// whose timestamp falls in the half-open window [from, to). This is the
 	// ledger-derived spend that renewal, reconcile, and rebuild all derive
@@ -159,6 +162,7 @@ type Store interface {
 // must treat ErrNotFound distinctly from an internal failure.
 type KeyStore interface {
 	SetKey(ctx context.Context, tenantID, key string, value string) StoreError
+	SetKeyNX(ctx context.Context, tenantID, key string, value string) (bool, StoreError)
 	GetKey(ctx context.Context, tenantID, key string) (string, StoreError)
 	DeleteKey(ctx context.Context, tenantID, key string) StoreError
 	DecrKey(ctx context.Context, tenantID, key string, value int64) (int64, StoreError)

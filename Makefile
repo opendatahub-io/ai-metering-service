@@ -36,6 +36,11 @@ rust-release:
 test-e2e:
 	go test ./e2e-tests/ -count=1 -v
 
+# Render the workload manifests the way a deployer consumes them. CI runs the
+# same build, so a broken reference fails a PR instead of a rollout.
+manifests:
+	kustomize build deploy/overlays/odh > /dev/null
+
 # Run the service locally against .local/config.yaml
 run:
 	go run ./cmd/metering-service --config-dir .local --debug

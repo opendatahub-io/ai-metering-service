@@ -47,7 +47,7 @@ func TestRecomputeTargetsDeletesStaleFlag(t *testing.T) {
 	targets := []store.ChargeTarget{{Identity: api.Identity{User: "alice", Tenant: tenantID}, Resource: resource}}
 	s := &fakeRenewalStore{rates: map[string]*api.RateResource{}}
 
-	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}); err != nil {
+	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}, false); err != nil {
 		t.Fatal(err)
 	}
 	if _, exists := kv.data[key]; exists {
@@ -69,7 +69,7 @@ func TestRecomputeTargetsKeepsFlagStillOwnedByPolicy(t *testing.T) {
 	kv.data[key] = string(admission.StateAllow)
 	targets := []store.ChargeTarget{{Identity: api.Identity{User: "alice", Tenant: tenantID}, Resource: resource}}
 
-	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}); err != nil {
+	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}, false); err != nil {
 		t.Fatal(err)
 	}
 	if kv.deleted[key] {
@@ -122,7 +122,7 @@ func TestRecomputeTargetsDeletesQualifiedGroupFlag(t *testing.T) {
 	}}
 	s := &fakeRenewalStore{rates: map[string]*api.RateResource{}}
 
-	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}); err != nil {
+	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}, false); err != nil {
 		t.Fatal(err)
 	}
 	if !kv.deleted[qualified] {
@@ -130,6 +130,53 @@ func TestRecomputeTargetsDeletesQualifiedGroupFlag(t *testing.T) {
 	}
 	if got := kv.data[plain]; got != string(admission.StateAllow) {
 		t.Fatalf("plain group flag = %q, want it untouched", got)
+	}
+}
+
+// dropUserKeys: when a user-allocation policy is deleted, its user-scoped
+// admission keys must be cleaned up even though they aren't in dropSubjects.
+func TestRecomputeTargetsDeletesStaleUserKey(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	subject := api.Subject{Kind: api.SubjectKindGroup, Name: "eng"}
+
+	// The user-allocation policy wrote a user-scoped flag. Now the policy
+	// is gone — no policies remain.
+	userFlagKey := admission.BuildAdmissionKey(tenantID, api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	kv := newFakeKeyStore()
+	kv.data[userFlagKey] = string(admission.StateDeny)
+
+	targets := []store.ChargeTarget{{Identity: api.Identity{User: "alice", Groups: []string{"eng"}, Tenant: tenantID}, Resource: resource}}
+	s := &fakeRenewalStore{rates: map[string]*api.RateResource{}}
+
+	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := kv.data[userFlagKey]; exists {
+		t.Fatal("stale user flag remains after user-allocation policy was deleted")
+	}
+	if !kv.deleted[userFlagKey] {
+		t.Fatal("user flag was not explicitly deleted")
+	}
+}
+
+// dropUserKeys=false must NOT delete user keys — they may belong to another
+// policy that is still active.
+func TestRecomputeTargetsKeepsUserKeyWhenNotDropping(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	subject := api.Subject{Kind: api.SubjectKindGroup, Name: "eng"}
+
+	userFlagKey := admission.BuildAdmissionKey(tenantID, api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	kv := newFakeKeyStore()
+	kv.data[userFlagKey] = string(admission.StateDeny)
+
+	targets := []store.ChargeTarget{{Identity: api.Identity{User: "alice", Groups: []string{"eng"}, Tenant: tenantID}, Resource: resource}}
+	s := &fakeRenewalStore{rates: map[string]*api.RateResource{}}
+
+	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}, false); err != nil {
+		t.Fatal(err)
+	}
+	if kv.deleted[userFlagKey] {
+		t.Fatal("user flag was deleted when dropUserKeys=false")
 	}
 }
 
@@ -161,11 +208,138 @@ func TestFlagStorageErrorsStopRecompute(t *testing.T) {
 	kv := &failingFlagStore{fakeKeyStore: newFakeKeyStore(), deleteErr: wantErr}
 	kv.data[key] = string(admission.StateDeny)
 	s := &fakeRenewalStore{rates: map[string]*api.RateResource{}}
-	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}); !errors.Is(err, wantErr) {
+	if err := RecomputeTargets(context.Background(), s, kv, tenantID, targets, []api.Subject{subject}, false); !errors.Is(err, wantErr) {
 		t.Fatalf("delete error = %v, want Redis failure", err)
 	}
 	if got := kv.data[key]; got != string(admission.StateDeny) {
 		t.Fatalf("failed delete changed flag to %q", got)
+	}
+}
+
+// Per-user allocation: the flag recompute reads the per-user balance key,
+// not the shared one.
+func TestRecomputeFlag_UserAllocationReadsPerUserBalance(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	subject := api.Subject{Kind: api.SubjectKindGroup, Name: "eng"}
+	policy := api.BudgetPolicyResource{Spec: api.BudgetPolicy{
+		BudgetRef: "b1", RateRef: "rate-1",
+		Subjects: []api.Subject{subject},
+		Options:  &api.PolicyOptions{Allocation: api.AllocationUser},
+	}}
+
+	s, kv := recomputeFixture(t, map[string]int64{}, []api.BudgetPolicyResource{policy})
+	// Set the per-user balance key for alice (positive → allow).
+	userKey := admission.BuildUserBalanceKey(tenantID, "b1", "alice")
+	kv.data[userKey] = "100"
+	// Set the shared balance key to negative (would deny if read).
+	sharedKey := admission.BuildBalanceKey(tenantID, "b1")
+	kv.data[sharedKey] = "-50"
+
+	identity := api.Identity{User: "alice", Groups: []string{"eng"}, Tenant: tenantID}
+	if err := recomputeFlag(context.Background(), s, kv, tenantID, identity, resource); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// User-allocation policies write to user-scoped admission keys, not group keys.
+	userFlagKey := admission.BuildAdmissionKey(tenantID, api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	if got := kv.data[userFlagKey]; got != string(admission.StateAllow) {
+		t.Fatalf("user flag = %q, want allow (per-user balance is positive)", got)
+	}
+	groupFlagKey := admission.BuildAdmissionKey(tenantID, subject, resource, "")
+	if _, exists := kv.data[groupFlagKey]; exists {
+		t.Fatal("group flag must not be written for user-allocation policy")
+	}
+}
+
+// Two users under the same group policy with user allocation must get
+// independent admission flags. Recomputing in either order must not
+// overwrite the other user's state.
+func TestRecomputeFlag_UserAllocationIsolatesTwoUsers(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	subject := api.Subject{Kind: api.SubjectKindGroup, Name: "eng"}
+	policy := api.BudgetPolicyResource{Spec: api.BudgetPolicy{
+		BudgetRef: "b1", RateRef: "rate-1",
+		Subjects: []api.Subject{subject},
+		Options:  &api.PolicyOptions{Allocation: api.AllocationUser},
+	}}
+
+	s, kv := recomputeFixture(t, map[string]int64{}, []api.BudgetPolicyResource{policy})
+
+	aliceKey := admission.BuildUserBalanceKey(tenantID, "b1", "alice")
+	bobKey := admission.BuildUserBalanceKey(tenantID, "b1", "bob")
+	kv.data[aliceKey] = "-1"
+	kv.data[bobKey] = "100"
+
+	alice := api.Identity{User: "alice", Groups: []string{"eng"}, Tenant: tenantID}
+	bob := api.Identity{User: "bob", Groups: []string{"eng"}, Tenant: tenantID}
+
+	aliceFlagKey := admission.BuildAdmissionKey(tenantID, api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	bobFlagKey := admission.BuildAdmissionKey(tenantID, api.Subject{Kind: api.SubjectKindUser, Name: "bob"}, resource, "")
+
+	for _, tc := range []struct {
+		name  string
+		order []api.Identity
+	}{
+		{"alice then bob", []api.Identity{alice, bob}},
+		{"bob then alice", []api.Identity{bob, alice}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			delete(kv.data, aliceFlagKey)
+			delete(kv.data, bobFlagKey)
+			kv.written = map[string]bool{}
+
+			for _, id := range tc.order {
+				if err := recomputeFlag(context.Background(), s, kv, tenantID, id, resource); err != nil {
+					t.Fatalf("recomputeFlag for %s: %v", id.User, err)
+				}
+			}
+
+			if got := kv.data[aliceFlagKey]; got != string(admission.StateDeny) {
+				t.Errorf("alice flag = %q, want deny (balance -1)", got)
+			}
+			if got := kv.data[bobFlagKey]; got != string(admission.StateAllow) {
+				t.Errorf("bob flag = %q, want allow (balance 100)", got)
+			}
+		})
+	}
+}
+
+// Mixed policies: a shared policy and a user-allocation policy on the same
+// group. The shared policy writes to the group key; the user-allocation
+// policy writes to per-user keys.
+func TestRecomputeFlag_MixedSharedAndUserAllocation(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+	subject := api.Subject{Kind: api.SubjectKindGroup, Name: "eng"}
+
+	sharedPolicy := api.BudgetPolicyResource{Spec: api.BudgetPolicy{
+		BudgetRef: "b-shared", RateRef: "rate-1",
+		Subjects: []api.Subject{subject},
+	}}
+	userPolicy := api.BudgetPolicyResource{Spec: api.BudgetPolicy{
+		BudgetRef: "b-user", RateRef: "rate-1",
+		Subjects: []api.Subject{subject},
+		Options:  &api.PolicyOptions{Allocation: api.AllocationUser},
+	}}
+
+	s, kv := recomputeFixture(t, map[string]int64{}, []api.BudgetPolicyResource{sharedPolicy, userPolicy})
+
+	// Shared budget has balance, user budget is exhausted.
+	kv.data[admission.BuildBalanceKey(tenantID, "b-shared")] = "500"
+	kv.data[admission.BuildUserBalanceKey(tenantID, "b-user", "alice")] = "-10"
+
+	alice := api.Identity{User: "alice", Groups: []string{"eng"}, Tenant: tenantID}
+	if err := recomputeFlag(context.Background(), s, kv, tenantID, alice, resource); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	groupFlagKey := admission.BuildAdmissionKey(tenantID, subject, resource, "")
+	if got := kv.data[groupFlagKey]; got != string(admission.StateAllow) {
+		t.Errorf("group flag = %q, want allow (shared budget positive)", got)
+	}
+
+	userFlagKey := admission.BuildAdmissionKey(tenantID, api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	if got := kv.data[userFlagKey]; got != string(admission.StateDeny) {
+		t.Errorf("user flag = %q, want deny (per-user budget exhausted)", got)
 	}
 }
 
