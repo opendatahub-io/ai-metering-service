@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/fips140"
 	"database/sql"
 	"flag"
 	"fmt"
@@ -23,6 +24,9 @@ func main() {
 	debug := flag.Bool("debug", false, "enable debug endpoints")
 	flag.Parse()
 
+	// enabled follows the host when the image is built with fips140=auto.
+	log.Printf("FIPS 140-3 module %s enabled=%t", fips140.Version(), fips140.Enabled())
+
 	cfg, err := config.Load(*configDir)
 	if err != nil {
 		log.Fatalf("failed to load config: %v", err)
@@ -35,10 +39,10 @@ func main() {
 	// The renewal sweep runs in every pod. The claim of a due budget is a
 	// row lock in Postgres, so multiple pods pick disjoint budgets and no
 	// leader election is needed.
-	renewer := balance.New(store, redis, cfg.Renewal)
+	sweeper := balance.New(store, redis, cfg)
 	go func() {
-		if err := renewer.Run(context.Background()); err != nil {
-			log.Printf("renewal sweep stopped: %v", err)
+		if err := sweeper.Run(context.Background()); err != nil {
+			log.Printf("sweep stopped: %v", err)
 		}
 	}()
 
@@ -51,7 +55,7 @@ func main() {
 	}
 
 	addr := fmt.Sprintf(":%d", cfg.Port)
-	srv := server.New(cfg, store, redis, renewer)
+	srv := server.New(cfg, store, redis, sweeper)
 
 	log.Printf("MeteringService starting on %s", addr)
 	if err := srv.Run(addr); err != nil {

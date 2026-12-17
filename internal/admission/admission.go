@@ -40,6 +40,10 @@ func BuildBalanceKey(tenantID, budgetID string) string {
 	return fmt.Sprintf("ai-metering:%s:balance:%s", tenantID, budgetID)
 }
 
+func BuildUserBalanceKey(tenantID, budgetID, user string) string {
+	return fmt.Sprintf("ai-metering:%s:balance:%s:user:%s", tenantID, budgetID, user)
+}
+
 func BuildReverseMapEntry(tenantID string, resource map[string]string) (key string, value string, err error) {
 	jsonResource, err := json.Marshal(resource)
 	if err != nil {

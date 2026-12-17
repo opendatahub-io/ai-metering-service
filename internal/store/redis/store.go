@@ -32,6 +32,14 @@ func (r *RedisStore) SetKey(ctx context.Context, tenantID, key string, value str
 	return nil
 }
 
+func (r *RedisStore) SetKeyNX(ctx context.Context, tenantID, key string, value string) (bool, store.StoreError) {
+	set, err := r.client.SetNX(ctx, key, value, 0).Result()
+	if err != nil {
+		return false, store.NewErrInternal("setnx key", err)
+	}
+	return set, nil
+}
+
 func (r *RedisStore) GetKey(ctx context.Context, tenantID, key string) (string, store.StoreError) {
 	val, err := r.client.Get(ctx, key).Result()
 	if err != nil {

@@ -43,11 +43,12 @@ func OverageState(overage *api.OverageSpec) State {
 }
 
 // StateForBalance derives the state a policy contributes for its budget's
-// current balance: a non-negative balance allows; a negative balance is
+// current balance: a positive balance allows; a zero or negative balance is
 // overage — hard enforcement denies, soft overage keeps admitting with the
-// over-budget signal.
+// over-budget signal. Zero denies so that a budget created with limit=0
+// blocks from the first request rather than allowing one free pass.
 func StateForBalance(balance int64, overage *api.OverageSpec) State {
-	if balance >= 0 {
+	if balance > 0 {
 		return StateAllow
 	}
 	return OverageState(overage)

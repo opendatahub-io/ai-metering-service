@@ -491,7 +491,7 @@ func (s *PGStore) ListBudgetPolicies(ctx context.Context, tenantID string, pg st
 
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, tenant_id, budget_ref, rate_ref, subjects, overage,
-		        deduct_overage, created_at, updated_at
+		        deduct_overage, options, created_at, updated_at
 		 FROM budget_policies WHERE tenant_id = $1 LIMIT $2 OFFSET $3`,
 		tenantID, limit, offset)
 	if err != nil {
@@ -519,7 +519,7 @@ func (s *PGStore) ListBudgetPolicies(ctx context.Context, tenantID string, pg st
 func (s *PGStore) GetBudgetPolicy(ctx context.Context, tenantID, id string) (*api.BudgetPolicyResource, store.StoreError) {
 	row := s.db.QueryRowContext(ctx,
 		`SELECT id, tenant_id, budget_ref, rate_ref, subjects, overage,
-		        deduct_overage, created_at, updated_at
+		        deduct_overage, options, created_at, updated_at
 		 FROM budget_policies WHERE tenant_id = $1 AND id = $2`, tenantID, id)
 	return scanBudgetPolicyResource(row)
 }
@@ -536,12 +536,19 @@ func (s *PGStore) CreateBudgetPolicy(ctx context.Context, tenantID string, polic
 			return nil, store.NewErrInternal("marshal policy overage", err)
 		}
 	}
+	var options []byte
+	if policy.Options != nil {
+		options, err = json.Marshal(policy.Options)
+		if err != nil {
+			return nil, store.NewErrInternal("marshal policy options", err)
+		}
+	}
 	res := &api.BudgetPolicyResource{Spec: *policy}
 	err = s.db.QueryRowContext(ctx,
-		`INSERT INTO budget_policies (tenant_id, budget_ref, rate_ref, subjects, overage, deduct_overage, created_by, updated_by)
-		 VALUES ($1, $2, $3, $4, $5, $6, $7, $7)
+		`INSERT INTO budget_policies (tenant_id, budget_ref, rate_ref, subjects, overage, deduct_overage, options, created_by, updated_by)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
 		 RETURNING id, created_at, updated_at, created_by, updated_by`,
-		tenantID, policy.BudgetRef, policy.RateRef, subjects, overage, policy.DeductOverage, actor,
+		tenantID, policy.BudgetRef, policy.RateRef, subjects, overage, policy.DeductOverage, options, actor,
 	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy)
 	if err != nil {
 		return nil, store.NewErrInternal("create budget policy", err)
@@ -562,14 +569,21 @@ func (s *PGStore) UpdateBudgetPolicy(ctx context.Context, tenantID, id string, p
 			return nil, store.NewErrInternal("marshal policy overage", err)
 		}
 	}
+	var options []byte
+	if policy.Options != nil {
+		options, err = json.Marshal(policy.Options)
+		if err != nil {
+			return nil, store.NewErrInternal("marshal policy options", err)
+		}
+	}
 	res := &api.BudgetPolicyResource{Spec: *policy}
 	err = s.db.QueryRowContext(ctx,
 		`UPDATE budget_policies SET budget_ref = $1, rate_ref = $2, subjects = $3,
-		        overage = $4, deduct_overage = $5, updated_by = $6, updated_at = now()
-		 WHERE tenant_id = $7 AND id = $8
+		        overage = $4, deduct_overage = $5, options = $6, updated_by = $7, updated_at = now()
+		 WHERE tenant_id = $8 AND id = $9
 		 RETURNING id, created_at, updated_at, created_by, updated_by`,
 		policy.BudgetRef, policy.RateRef, subjects, overage,
-		policy.DeductOverage, actor, tenantID, id,
+		policy.DeductOverage, options, actor, tenantID, id,
 	).Scan(&res.Metadata.ID, &res.Metadata.CreatedAt, &res.Metadata.UpdatedAt, &res.Metadata.CreatedBy, &res.Metadata.UpdatedBy)
 	if err != nil {
 		return nil, wrapPGError(err, "budget policy not found")
@@ -652,7 +666,7 @@ func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, id
 	// NULL join ("rate does not resolve") rather than a cast error that
 	// would break every policy in the tenant.
 	q := `SELECT p.id, p.tenant_id, p.budget_ref, p.rate_ref, p.subjects, p.overage,
-	             p.deduct_overage, p.created_at, p.updated_at, r.items,
+	             p.deduct_overage, p.options, p.created_at, p.updated_at, r.items,
 	             ovr.items AS overage_items
 	      FROM budget_policies p
 	      LEFT JOIN rates r ON r.tenant_id = p.tenant_id AND r.id::text = p.rate_ref
@@ -669,10 +683,11 @@ func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, id
 	var resolved []store.PolicyWithRates
 	for rows.Next() {
 		var p api.BudgetPolicyResource
-		var subjectsJSON, overageJSON, itemsJSON, overageItemsJSON []byte
+		var subjectsJSON, overageJSON, optionsJSON, itemsJSON, overageItemsJSON []byte
 		if err := rows.Scan(&p.Metadata.ID, &p.Metadata.TenantID,
 			&p.Spec.BudgetRef, &p.Spec.RateRef,
 			&subjectsJSON, &overageJSON, &p.Spec.DeductOverage,
+			&optionsJSON,
 			&p.Metadata.CreatedAt, &p.Metadata.UpdatedAt, &itemsJSON,
 			&overageItemsJSON); err != nil {
 			return nil, store.NewErrInternal("scan policy with rates", err)
@@ -684,6 +699,12 @@ func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, id
 			p.Spec.Overage = &api.OverageSpec{}
 			if err := json.Unmarshal(overageJSON, p.Spec.Overage); err != nil {
 				return nil, store.NewErrInternal("unmarshal policy overage", err)
+			}
+		}
+		if len(optionsJSON) > 0 {
+			p.Spec.Options = &api.PolicyOptions{}
+			if err := json.Unmarshal(optionsJSON, p.Spec.Options); err != nil {
+				return nil, store.NewErrInternal("unmarshal policy options", err)
 			}
 		}
 		if itemsJSON == nil {
@@ -710,7 +731,7 @@ func (s *PGStore) FindPoliciesWithRates(ctx context.Context, tenantID string, id
 func (s *PGStore) FindPoliciesForBudget(ctx context.Context, tenantID, budgetID string) ([]api.BudgetPolicyResource, store.StoreError) {
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT id, tenant_id, budget_ref, rate_ref, subjects, overage,
-		        deduct_overage, created_at, updated_at
+		        deduct_overage, options, created_at, updated_at
 		 FROM budget_policies WHERE tenant_id = $1 AND budget_ref = $2`,
 		tenantID, budgetID)
 	if err != nil {
@@ -910,6 +931,40 @@ func (s *PGStore) ListChargeTargets(ctx context.Context, tenantID, budgetID stri
 	}
 	if err := rows.Err(); err != nil {
 		return nil, store.NewErrInternal("list charge targets iteration", err)
+	}
+	return targets, nil
+}
+
+func (s *PGStore) ListChargeTargetsInWindow(ctx context.Context, tenantID, budgetID string, from, to time.Time) ([]store.ChargeTarget, store.StoreError) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT DISTINCT u.identity, u.resource
+		 FROM usage u JOIN usage_charges c ON c.usage_id = u.id
+		 WHERE u.tenant_id = $1 AND c.budget_ref = $2
+		   AND u.timestamp >= $3 AND u.timestamp < $4`,
+		tenantID, budgetID, from, to)
+	if err != nil {
+		return nil, store.NewErrInternal("list charge targets in window", err)
+	}
+	defer rows.Close()
+
+	var targets []store.ChargeTarget
+	for rows.Next() {
+		var identityJSON, resourceJSON []byte
+		if err := rows.Scan(&identityJSON, &resourceJSON); err != nil {
+			return nil, store.NewErrInternal("scan charge target", err)
+		}
+		var target store.ChargeTarget
+		if err := json.Unmarshal(identityJSON, &target.Identity); err != nil {
+			return nil, store.NewErrInternal("unmarshal charge target identity", err)
+		}
+		if err := json.Unmarshal(resourceJSON, &target.Resource); err != nil {
+			return nil, store.NewErrInternal("unmarshal charge target resource", err)
+		}
+		target.Identity.Tenant = tenantID
+		targets = append(targets, target)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, store.NewErrInternal("list charge targets in window iteration", err)
 	}
 	return targets, nil
 }
@@ -1477,10 +1532,11 @@ func scanBudgetResource(s scanner) (*api.BudgetResource, store.StoreError) {
 
 func scanBudgetPolicyResource(s scanner) (*api.BudgetPolicyResource, store.StoreError) {
 	var p api.BudgetPolicyResource
-	var subjectsJSON, overageJSON []byte
+	var subjectsJSON, overageJSON, optionsJSON []byte
 	if err := s.Scan(&p.Metadata.ID, &p.Metadata.TenantID,
 		&p.Spec.BudgetRef, &p.Spec.RateRef,
 		&subjectsJSON, &overageJSON, &p.Spec.DeductOverage,
+		&optionsJSON,
 		&p.Metadata.CreatedAt, &p.Metadata.UpdatedAt); err != nil {
 		return nil, wrapPGError(err, "budget policy not found")
 	}
@@ -1491,6 +1547,12 @@ func scanBudgetPolicyResource(s scanner) (*api.BudgetPolicyResource, store.Store
 		p.Spec.Overage = &api.OverageSpec{}
 		if err := json.Unmarshal(overageJSON, p.Spec.Overage); err != nil {
 			return nil, store.NewErrInternal("unmarshal policy overage", err)
+		}
+	}
+	if len(optionsJSON) > 0 {
+		p.Spec.Options = &api.PolicyOptions{}
+		if err := json.Unmarshal(optionsJSON, p.Spec.Options); err != nil {
+			return nil, store.NewErrInternal("unmarshal policy options", err)
 		}
 	}
 	return &p, nil

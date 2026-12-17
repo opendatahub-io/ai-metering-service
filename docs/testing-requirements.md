@@ -11,7 +11,7 @@ path work together. The two suites should not duplicate the same behavior.
 | --- | --- |
 | Metering service team | Service APIs, CloudEvent ingestion, event-time pricing, idempotent settlement, balances, admission flag writes, renewal, reconciliation, and metrics. Own the Go unit, handler, and live-stack E2E tests in this repository. |
 | Admission crate and Redis teams | Redis key compatibility with the service, identity and resource matching, state folding, read failures, and admission performance under load. Coordinate failure and load scenarios with the Redis team. |
-| AI Gateway Operator (AGO) team | Module CRD schema and reconciliation, metering Deployment, Service and monitoring resources, readiness, cleanup, and upgrades. AGO owns the `AIGateway` module CR, not DSC or DSCI. |
+| AI Gateway Operator (AGO) team | Module CRD schema and reconciliation, rendering the workload manifests this repository owns (`deploy/base`), readiness, cleanup, and upgrades. AGO owns the `AIGateway` module CR, not DSC or DSCI. |
 | AI Gateway Controller (AGC) team | Per-tenant metering opt-in, Praxis admission configuration, and delivery of the read-only Redis credential to the tenant gateway. |
 | ODH platform operator team | DSC/DSCI/platform CR lifecycle, deployment of AGO and its ServiceAccount/RBAC, environment injection, and aggregation of module status. |
 | MaaS component maintainers (`opendatahub-tests`) | Python cluster-level product E2E under `tests/ai_gateway/models_as_a_service/metering/`, including fixtures, markers, and cross-component assertions. |

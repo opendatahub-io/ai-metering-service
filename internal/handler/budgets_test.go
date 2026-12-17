@@ -91,6 +91,10 @@ func (s *budgetStore) ListChargeTargets(context.Context, string, string) ([]stor
 	return s.targets, nil
 }
 
+func (s *budgetStore) ListChargeTargetsInWindow(context.Context, string, string, time.Time, time.Time) ([]store.ChargeTarget, store.StoreError) {
+	return s.targets, nil
+}
+
 func (s *budgetStore) FindPoliciesWithRates(context.Context, string, api.Identity) ([]store.PolicyWithRates, store.StoreError) {
 	return s.policies, nil
 }
@@ -115,6 +119,14 @@ type budgetKV struct {
 func (k *budgetKV) SetKey(ctx context.Context, tenantID, key, value string) store.StoreError {
 	k.keys[key] = value
 	return nil
+}
+
+func (k *budgetKV) SetKeyNX(_ context.Context, _, key, value string) (bool, store.StoreError) {
+	if _, exists := k.keys[key]; exists {
+		return false, nil
+	}
+	k.keys[key] = value
+	return true, nil
 }
 
 func (k *budgetKV) DeleteKey(ctx context.Context, tenantID, key string) store.StoreError {
@@ -397,6 +409,39 @@ func TestBudgetDelete(t *testing.T) {
 	}
 	if _, exists := kv.keys[key]; exists {
 		t.Fatal("deleted budget's balance key remains")
+	}
+}
+
+// Budget deletion must clean up per-user balance keys alongside the shared one.
+func TestBudgetDelete_CleansUpUserBalanceKeys(t *testing.T) {
+	sharedKey := admission.BuildBalanceKey("acme-corp", "b1")
+	aliceKey := admission.BuildUserBalanceKey("acme-corp", "b1", "alice")
+	bobKey := admission.BuildUserBalanceKey("acme-corp", "b1", "bob")
+	kv := &budgetKV{keys: map[string]string{
+		sharedKey: "100",
+		aliceKey:  "40",
+		bobKey:    "60",
+	}}
+	bs := &budgetStore{
+		targets: []store.ChargeTarget{
+			{Identity: api.Identity{User: "alice"}, Resource: map[string]string{"model": "m1"}},
+			{Identity: api.Identity{User: "bob"}, Resource: map[string]string{"model": "m1"}},
+		},
+	}
+	router := budgetRouter(bs, kv)
+
+	req := httptest.NewRequest(http.MethodDelete, "/budgets/b1", nil)
+	req.Header.Set("X-Tenant", "acme-corp")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusNoContent)
+	}
+	for _, key := range []string{sharedKey, aliceKey, bobKey} {
+		if _, exists := kv.keys[key]; exists {
+			t.Errorf("key %s not deleted", key)
+		}
 	}
 }
 

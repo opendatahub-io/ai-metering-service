@@ -96,23 +96,35 @@ type fakeKV struct {
 	store.KeyStore
 	balance   int64
 	decrCalls int
+	decrKeys  []string
 	set       map[string]string
+	perKey    map[string]string
 	// missing simulates a flushed Redis: the balance counter is absent.
 	missing bool
 }
 
 func newFakeKV(balance int64) *fakeKV {
-	return &fakeKV{balance: balance, set: make(map[string]string)}
+	return &fakeKV{balance: balance, set: make(map[string]string), perKey: make(map[string]string)}
 }
 
 func (k *fakeKV) DecrKey(ctx context.Context, tenantID, key string, value int64) (int64, store.StoreError) {
 	k.decrCalls++
+	k.decrKeys = append(k.decrKeys, key)
+	if v, ok := k.perKey[key]; ok {
+		bal, _ := strconv.ParseInt(v, 10, 64)
+		bal -= value
+		k.perKey[key] = strconv.FormatInt(bal, 10)
+		return bal, nil
+	}
 	k.balance -= value
 	return k.balance, nil
 }
 
 func (k *fakeKV) GetKey(ctx context.Context, tenantID, key string) (string, store.StoreError) {
 	if v, ok := k.set[key]; ok {
+		return v, nil
+	}
+	if v, ok := k.perKey[key]; ok {
 		return v, nil
 	}
 	if !k.missing && strings.Contains(key, ":balance:") {
@@ -123,6 +135,23 @@ func (k *fakeKV) GetKey(ctx context.Context, tenantID, key string) (string, stor
 
 func (k *fakeKV) SetKey(ctx context.Context, tenantID, key, value string) store.StoreError {
 	k.set[key] = value
+	return nil
+}
+
+func (k *fakeKV) SetKeyNX(_ context.Context, _, key, value string) (bool, store.StoreError) {
+	if _, exists := k.set[key]; exists {
+		return false, nil
+	}
+	if _, exists := k.perKey[key]; exists {
+		return false, nil
+	}
+	k.perKey[key] = value
+	return true, nil
+}
+
+func (k *fakeKV) DeleteKey(_ context.Context, _, key string) store.StoreError {
+	delete(k.set, key)
+	delete(k.perKey, key)
 	return nil
 }
 
@@ -348,7 +377,8 @@ func TestApplyChargeSkipsBudgetThatNoLongerExists(t *testing.T) {
 	kv := h.kvStore.(*fakeKV)
 	kv.missing = true
 
-	remaining, err := h.applyCharge(context.Background(), "acme-corp", "gone-budget", 10)
+	balanceKey := admission.BuildBalanceKey("acme-corp", "gone-budget")
+	remaining, err := h.applyCharge(context.Background(), "acme-corp", "gone-budget", balanceKey, 10, "")
 	if err != nil {
 		t.Fatalf("applyCharge: %v", err)
 	}
@@ -357,5 +387,135 @@ func TestApplyChargeSkipsBudgetThatNoLongerExists(t *testing.T) {
 	}
 	if kv.decrCalls != 0 {
 		t.Errorf("DecrKey calls = %d, want 0", kv.decrCalls)
+	}
+}
+
+// Per-user allocation: the ingest path decrements the per-user balance key
+// (balance:{budget_id}:user:{user}) instead of the shared key (balance:{budget_id}).
+func TestIngestUserAllocationDecrementsPerUserKey(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+
+	fs := &fakeStore{
+		policies: []store.PolicyWithRates{
+			paired(api.BudgetPolicyResource{Spec: api.BudgetPolicy{
+				BudgetRef: "b1",
+				RateRef:   "r1",
+				Subjects:  []api.Subject{{Kind: api.SubjectKindGroup, Name: "team"}},
+				Options:   &api.PolicyOptions{Allocation: api.AllocationUser},
+			}}, []api.RateItem{{Resource: resource, Costs: map[string]int64{"input_tokens": 2}}}),
+		},
+		chargeInserted: []bool{true},
+		budget: &api.BudgetResource{
+			Metadata: api.Metadata{ID: "b1", TenantID: "acme-corp"},
+			Spec:     api.Budget{Limit: 100},
+		},
+	}
+	kv := newFakeKV(100)
+
+	if code := ingestEvent(t, fs, kv, usageEvent()); code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", code, http.StatusNoContent)
+	}
+
+	if kv.decrCalls != 1 {
+		t.Fatalf("DecrKey calls = %d, want 1", kv.decrCalls)
+	}
+	wantKey := admission.BuildUserBalanceKey("acme-corp", "b1", "alice")
+	if len(kv.decrKeys) == 0 || kv.decrKeys[0] != wantKey {
+		t.Errorf("decremented key = %q, want per-user key %q", kv.decrKeys, wantKey)
+	}
+	// User-allocation writes to user-scoped admission key, not the group key.
+	userFlagKey := admission.BuildAdmissionKey("acme-corp",
+		api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	if got := kv.set[userFlagKey]; got != string(admission.StateAllow) {
+		t.Errorf("user flag = %q, want allow (balance still positive)", got)
+	}
+	groupKey := admission.BuildAdmissionKey("acme-corp",
+		api.Subject{Kind: api.SubjectKindGroup, Name: "team"}, resource, "")
+	if _, exists := kv.set[groupKey]; exists {
+		t.Error("group flag must not be written for user-allocation policy")
+	}
+}
+
+// Two users under the same group policy with user allocation: Alice's
+// per-user balance is exhausted, Bob's is healthy. Ingesting both events
+// must produce independent flags — deny for Alice, allow for Bob —
+// regardless of processing order.
+func TestIngestUserAllocationTwoUsersIsolated(t *testing.T) {
+	resource := map[string]string{"model": "m1"}
+
+	policySpec := api.BudgetPolicy{
+		BudgetRef: "b1",
+		RateRef:   "r1",
+		Subjects:  []api.Subject{{Kind: api.SubjectKindGroup, Name: "team"}},
+		Options:   &api.PolicyOptions{Allocation: api.AllocationUser},
+	}
+	items := []api.RateItem{{Resource: resource, Costs: map[string]int64{"input_tokens": 2}}}
+
+	aliceEvent := func(id string) *api.CloudEvent {
+		return &api.CloudEvent{
+			SpecVersion: "1.0", ID: id, Source: "praxis/test",
+			Type: "io.opendatahub.aigateway.usage.v1", Time: time.Now(),
+			Data: api.CloudEventData{
+				RequestID: "req-" + id,
+				Identity:  api.Identity{User: "alice", Groups: []string{"team"}, Tenant: "acme-corp"},
+				Resource:  resource, Usage: map[string]int64{"input_tokens": 10},
+			},
+		}
+	}
+	bobEvent := func(id string) *api.CloudEvent {
+		return &api.CloudEvent{
+			SpecVersion: "1.0", ID: id, Source: "praxis/test",
+			Type: "io.opendatahub.aigateway.usage.v1", Time: time.Now(),
+			Data: api.CloudEventData{
+				RequestID: "req-" + id,
+				Identity:  api.Identity{User: "bob", Groups: []string{"team"}, Tenant: "acme-corp"},
+				Resource:  resource, Usage: map[string]int64{"input_tokens": 10},
+			},
+		}
+	}
+
+	aliceFlagKey := admission.BuildAdmissionKey("acme-corp",
+		api.Subject{Kind: api.SubjectKindUser, Name: "alice"}, resource, "")
+	bobFlagKey := admission.BuildAdmissionKey("acme-corp",
+		api.Subject{Kind: api.SubjectKindUser, Name: "bob"}, resource, "")
+
+	for _, tc := range []struct {
+		name   string
+		first  func(string) *api.CloudEvent
+		second func(string) *api.CloudEvent
+	}{
+		{"alice then bob", aliceEvent, bobEvent},
+		{"bob then alice", bobEvent, aliceEvent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fs := &fakeStore{
+				policies: []store.PolicyWithRates{
+					paired(api.BudgetPolicyResource{Spec: policySpec}, items),
+				},
+				chargeInserted: []bool{true, true},
+			}
+			kv := newFakeKV(0)
+			// Alice's per-user balance: exhausted. Bob's: healthy.
+			aliceBalKey := admission.BuildUserBalanceKey("acme-corp", "b1", "alice")
+			bobBalKey := admission.BuildUserBalanceKey("acme-corp", "b1", "bob")
+			kv.perKey[aliceBalKey] = "-1"
+			kv.perKey[bobBalKey] = "500"
+
+			if code := ingestEvent(t, fs, kv, tc.first("evt-1")); code != http.StatusNoContent {
+				t.Fatalf("first event: status = %d, want %d", code, http.StatusNoContent)
+			}
+			// Reset for second event.
+			fs.insertChargeCalls = 0
+			if code := ingestEvent(t, fs, kv, tc.second("evt-2")); code != http.StatusNoContent {
+				t.Fatalf("second event: status = %d, want %d", code, http.StatusNoContent)
+			}
+
+			if got := kv.set[aliceFlagKey]; got != string(admission.StateDeny) {
+				t.Errorf("alice flag = %q, want deny (balance exhausted)", got)
+			}
+			if got := kv.set[bobFlagKey]; got != string(admission.StateAllow) {
+				t.Errorf("bob flag = %q, want allow (balance healthy)", got)
+			}
+		})
 	}
 }

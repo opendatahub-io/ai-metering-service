@@ -11,12 +11,12 @@ import (
 	"github.com/opendatahub-io/ai-metering-service/internal/config"
 )
 
-func TestHealth_WithRenewer(t *testing.T) {
+func TestHealth_WithSweeper(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 
-	renewer := balance.New(nil, nil, config.RenewalConfig{})
-	h := NewHealthHandler(renewer)
+	sweeper := balance.New(nil, nil, &config.Config{})
+	h := NewHealthHandler(sweeper)
 	router.GET("/health", h.Health)
 
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
@@ -44,7 +44,7 @@ func TestHealth_WithRenewer(t *testing.T) {
 	}
 }
 
-func TestHealth_NilRenewer(t *testing.T) {
+func TestHealth_NilSweeper(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 
@@ -65,6 +65,6 @@ func TestHealth_NilRenewer(t *testing.T) {
 		t.Errorf("status = %v, want ok", body["status"])
 	}
 	if body["renewal"] != nil {
-		t.Error("renewal section should be absent when renewer is nil")
+		t.Error("renewal section should be absent when sweeper is nil")
 	}
 }

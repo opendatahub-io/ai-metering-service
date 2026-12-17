@@ -60,7 +60,9 @@ fn identity_group_segment(organization: Option<&str>, group: &str) -> String {
 pub fn build_admission_keys(tenant_id: &str, identity: &Identity, resource: &Resource) -> AdmissionKeys {
     let hash = resource_hash(resource);
 
-    let org = identity.subjects.iter()
+    let org = identity
+        .subjects
+        .iter()
         .find(|s| s.kind == "organization")
         .map(|s| s.id.as_str());
 
@@ -158,9 +160,7 @@ mod tests {
     fn build_admission_keys_no_org_leaves_groups_bare() {
         let id = Identity {
             tenant: "acme-corp".to_string(),
-            subjects: vec![
-                subject("group", "data-science"),
-            ],
+            subjects: vec![subject("group", "data-science")],
         };
         let res = resource(&[("model", "granite-3.3-8b"), ("provider", "ibm")]);
         let hash = resource_hash(&res);
@@ -179,10 +179,7 @@ mod tests {
     fn build_admission_keys_skips_empty_id() {
         let id = Identity {
             tenant: "acme-corp".to_string(),
-            subjects: vec![
-                subject("user", ""),
-                subject("group", "data-science"),
-            ],
+            subjects: vec![subject("user", ""), subject("group", "data-science")],
         };
         let res = resource(&[("model", "granite-3.3-8b"), ("provider", "ibm")]);
         let keys = build_admission_keys("acme-corp", &id, &res);
@@ -229,10 +226,7 @@ mod tests {
     fn build_admission_keys_escapes_literal_slash_in_group_name() {
         let plain = Identity {
             tenant: "acme-corp".to_string(),
-            subjects: vec![
-                subject("user", "alice"),
-                subject("group", "research/eng"),
-            ],
+            subjects: vec![subject("user", "alice"), subject("group", "research/eng")],
         };
         let qualified = Identity {
             tenant: "acme-corp".to_string(),
@@ -249,13 +243,15 @@ mod tests {
         let qualified_keys = build_admission_keys("acme-corp", &qualified, &res);
 
         // Plain: "/" in name is escaped → %2F
-        assert!(plain_keys.all().iter().any(|k|
-            *k == format!("ai-metering:acme-corp:admit:group:research%2Feng:{hash}")
-        ));
+        assert!(plain_keys
+            .all()
+            .iter()
+            .any(|k| *k == format!("ai-metering:acme-corp:admit:group:research%2Feng:{hash}")));
         // Qualified: "/" is the org/name separator
-        assert!(qualified_keys.all().iter().any(|k|
-            *k == format!("ai-metering:acme-corp:admit:group:research/eng:{hash}")
-        ));
+        assert!(qualified_keys
+            .all()
+            .iter()
+            .any(|k| *k == format!("ai-metering:acme-corp:admit:group:research/eng:{hash}")));
 
         // The two must differ
         let plain_group: Vec<_> = plain_keys.all().iter().filter(|k| k.contains(":group:")).collect();
@@ -274,9 +270,10 @@ mod tests {
         let hash = resource_hash(&res);
         let keys = build_admission_keys("acme-corp", &id, &res);
 
-        assert!(keys.all().iter().any(|k|
-            *k == format!("ai-metering:acme-corp:admit:group:engineering:{hash}")
-        ));
+        assert!(keys
+            .all()
+            .iter()
+            .any(|k| *k == format!("ai-metering:acme-corp:admit:group:engineering:{hash}")));
     }
 
     // A "%" in a group name is escaped to "%25" so it cannot collide with

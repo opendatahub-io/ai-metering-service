@@ -14,11 +14,11 @@ type Server struct {
 	cfg    *config.Config
 }
 
-func New(cfg *config.Config, s store.Store, kv store.KeyStore, renewer *balance.Renewer) *Server {
+func New(cfg *config.Config, s store.Store, kv store.KeyStore, sweeper *balance.Sweeper) *Server {
 	gin.SetMode(gin.ReleaseMode)
 	r := gin.Default()
 
-	r.GET("/health", handler.NewHealthHandler(renewer).Health)
+	r.GET("/health", handler.NewHealthHandler(sweeper).Health)
 	// Scraped by Prometheus, not proxied through Praxis: no tenant scope.
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
 
@@ -45,7 +45,7 @@ func New(cfg *config.Config, s store.Store, kv store.KeyStore, renewer *balance.
 	v1.PUT("/budgets/:id", budgets.Update)
 	v1.DELETE("/budgets/:id", budgets.Delete)
 
-	policies := handler.NewBudgetPoliciesHandler(s, kv)
+	policies := handler.NewBudgetPoliciesHandler(s, kv, cfg)
 	v1.GET("/budget_policies", policies.List)
 	v1.GET("/budget_policies/:id", policies.Get)
 	v1.POST("/budget_policies", policies.Create)

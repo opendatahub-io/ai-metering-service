@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -129,7 +130,7 @@ func (h *EventsHandler) Ingest(c *gin.Context) {
 		return
 	}
 
-	if err := h.decrementBalances(c.Request.Context(), tenantID, event.ID, s); err != nil {
+	if err := h.decrementBalances(c.Request.Context(), tenantID, &event, s); err != nil {
 		log.Printf("account for event %s: %v", event.ID, err)
 		c.JSON(http.StatusInternalServerError, api.NewError(api.ErrCannotUpdateBalance, "failed to update balance"))
 		return
@@ -245,9 +246,13 @@ func (h *EventsHandler) settleUsage(ctx context.Context, tenantID string, event 
 // counters — one decrement per budget, at the winning charge's cost — and
 // records the post-decrement balances (and their gauges). Balances may go
 // negative — that is overage, not an error.
-func (h *EventsHandler) decrementBalances(ctx context.Context, tenantID, eventID string, s *settlement) error {
+//
+// For per-user allocation policies the counter is per (budget, user);
+// for shared allocation (the default) it is per budget.
+func (h *EventsHandler) decrementBalances(ctx context.Context, tenantID string, event *api.CloudEvent, s *settlement) error {
 	s.balances = make(map[string]int64, len(s.settled))
 	decremented := make(map[string]bool)
+	user := event.Data.Identity.User
 	for _, charge := range s.charges {
 		ref := charge.Policy.Spec.BudgetRef
 		if !s.settled[ref] || decremented[ref] {
@@ -255,46 +260,77 @@ func (h *EventsHandler) decrementBalances(ctx context.Context, tenantID, eventID
 		}
 		decremented[ref] = true
 
-		remaining, err := h.applyCharge(ctx, tenantID, ref, s.costs[ref])
+		balanceKey := admission.BuildBalanceKey(tenantID, ref)
+		allocUser := ""
+		if charge.Policy.Spec.EffectiveAllocation() == api.AllocationUser {
+			if user == "" {
+				log.Printf("skipping user-allocation charge for budget %s: event %s has no user identity", ref, event.ID)
+				continue
+			}
+			balanceKey = admission.BuildUserBalanceKey(tenantID, ref, user)
+			allocUser = user
+		}
+
+		remaining, err := h.applyCharge(ctx, tenantID, ref, balanceKey, s.costs[ref], allocUser)
 		if err != nil {
 			return err
 		}
 		s.balances[ref] = remaining
 		metrics.SetBudgetBalance(tenantID, ref, remaining)
 		if remaining < 0 {
-			log.Printf("overage for event %s budget %s: %d", eventID, ref, remaining)
+			log.Printf("overage for event %s budget %s: %d", event.ID, ref, remaining)
 		}
 	}
 	return nil
 }
 
-// applyCharge decrements a budget's balance counter, rebuilding it from the
-// ledger first when Redis has lost it. A DECRBY on a missing key would create
-// the counter at -cost: a negative balance that reads as overage, and a flag
-// fold that denies traffic, until the next reconcile repairs it. The rebuild
-// already includes this event's charge — settlement runs before the counter
-// update — so the decrement is skipped in that case.
+// applyCharge decrements a budget's balance counter. For shared allocation,
+// the key is rebuilt from the ledger when missing (a DECRBY on a missing key
+// would start at zero and immediately go negative). For per-user allocation,
+// SETNX initializes the key to the budget limit on first use, then DECRBY
+// proceeds — no ledger query on the hot path.
 //
-// The extra read costs one round trip per charged budget on the ingest path.
-// It buys correctness after a Redis flush; a DECRATOMIC script could fold it
-// back into one call if ingest throughput ever makes that matter.
-//
-// Known race, accepted: two events for the same budget settling concurrently
-// while the key is missing can double-apply a charge. If A's rebuild runs
-// after B settled, A's ledger sum already includes B's cost and A writes the
-// key; B's read then finds the key present and decrements its own cost a
-// second time, leaving the counter low (a false overage/deny) until the next
-// reconcile recomputes it. The reverse interleaving leaves a stale SET. Both
-// windows are bounded by the reconcile interval — the same bound renewal and
-// reconcile already accept — and serialising them would mean a lock on the
-// ingest hot path, which is not worth it for a post-flush-only case.
-func (h *EventsHandler) applyCharge(ctx context.Context, tenantID, budgetRef string, cost int64) (int64, error) {
-	balanceKey := admission.BuildBalanceKey(tenantID, budgetRef)
+// After a Redis flush the per-user SETNX resets to the full limit (slightly
+// optimistic until reconcile repairs it), which is the same drift class the
+// shared rebuild already accepts. The shared path's rebuild is more precise
+// but costs a DB round trip; per-user avoids that because the common case is
+// a genuinely new user, not a flush recovery.
+func (h *EventsHandler) applyCharge(ctx context.Context, tenantID, budgetRef, balanceKey string, cost int64, allocUser string) (int64, error) {
+	if allocUser != "" {
+		return h.applyUserCharge(ctx, tenantID, budgetRef, balanceKey, cost)
+	}
+	return h.applySharedCharge(ctx, tenantID, budgetRef, balanceKey, cost)
+}
+
+// applyUserCharge uses SETNX to initialize a new user's balance to the budget
+// limit, then DECRBY to apply the charge. SETNX is a no-op when the key
+// already exists.
+func (h *EventsHandler) applyUserCharge(ctx context.Context, tenantID, budgetRef, balanceKey string, cost int64) (int64, error) {
+	budget, err := h.store.GetBudget(ctx, tenantID, budgetRef)
+	if errors.Is(err, store.ErrNotFound) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("get budget %s: %w", budgetRef, err)
+	}
+	if _, err := h.kvStore.SetKeyNX(ctx, tenantID, balanceKey, strconv.FormatInt(budget.Spec.Limit, 10)); err != nil {
+		return 0, fmt.Errorf("initialize user balance for budget %s: %w", budgetRef, err)
+	}
+	remaining, err := h.kvStore.DecrKey(ctx, tenantID, balanceKey, cost)
+	if err != nil {
+		return 0, fmt.Errorf("decrement balance for budget %s: %w", budgetRef, err)
+	}
+	return remaining, nil
+}
+
+// applySharedCharge rebuilds the shared balance from the ledger when missing,
+// then decrements. The rebuild already includes this event's charge (settlement
+// runs before the counter update), so the decrement is skipped in that case.
+func (h *EventsHandler) applySharedCharge(ctx context.Context, tenantID, budgetRef, balanceKey string, cost int64) (int64, error) {
 	if _, err := h.kvStore.GetKey(ctx, tenantID, balanceKey); err != nil {
 		if !errors.Is(err, store.ErrNotFound) {
 			return 0, fmt.Errorf("read balance for budget %s: %w", budgetRef, err)
 		}
-		// Redis has no counter for this budget — lost to a flush or failover.
 		budget, err := h.store.GetBudget(ctx, tenantID, budgetRef)
 		if errors.Is(err, store.ErrNotFound) {
 			return 0, nil

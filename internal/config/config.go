@@ -12,13 +12,14 @@ import (
 )
 
 type Config struct {
-	Port     int            `yaml:"port"`
-	Debug    bool           `yaml:"-"`
-	TLS      TLSConfig      `yaml:"tls"`
-	Postgres PostgresConfig `yaml:"postgres"`
-	Redis    RedisConfig    `yaml:"redis"`
-	Renewal  RenewalConfig  `yaml:"renewal"`
-	Catalog  CatalogConfig  `yaml:"catalog"`
+	Port      int             `yaml:"port"`
+	Debug     bool            `yaml:"-"`
+	TLS       TLSConfig       `yaml:"tls"`
+	Postgres  PostgresConfig  `yaml:"postgres"`
+	Redis     RedisConfig     `yaml:"redis"`
+	Renewal   RenewalConfig   `yaml:"renewal"`
+	Reconcile ReconcileConfig `yaml:"reconcile"`
+	Catalog   CatalogConfig   `yaml:"catalog"`
 	// UserHeader names the HTTP header carrying the authenticated
 	// caller's forwarded identity (Praxis proxies the request and
 	// forwards the user MaaS authenticated upstream). It feeds the /my
@@ -36,6 +37,10 @@ type Config struct {
 	// /my/utilization scoping. Defaults to X-MaaS-Organization-ID, the
 	// MaaS forwarded-identity convention.
 	OrganizationHeader string `yaml:"organizationHeader"`
+	// CollectUserIdentity controls whether user identity is recorded in
+	// usage events. When false, per-user budget allocation is rejected at
+	// policy creation time. Defaults to true.
+	CollectUserIdentity *bool `yaml:"collectUserIdentity"`
 }
 
 type CatalogConfig struct {
@@ -56,24 +61,63 @@ type RedisConfig struct {
 	URL string `yaml:"url"`
 }
 
-// RenewalConfig configures the in-process budget renewal sweep and
-// reconcile loop. Zero values fall back to the renewal package's defaults
-// (30s sweep interval, 10m reconcile interval, 100 budgets per pass).
+// RenewalConfig configures the in-process budget renewal sweep loop.
+// Zero values fall back to defaults (30s interval, 100 budgets per pass).
 type RenewalConfig struct {
 	// Interval is the sweep cadence. Budget periods are day-to-month scale,
 	// so a renewal landing an interval after the boundary is fine — it
 	// fails closed (briefly denying traffic that should now be allowed),
 	// the safe direction.
 	Interval time.Duration `yaml:"interval"`
-	// ReconcileInterval is the cadence of the self-heal that rebuilds
-	// balances and flags in Redis from the usage ledger. It bounds how
-	// long drift between the ledger and the Redis counters (or a Redis
-	// data loss) can persist: startup reconcile aside, a lost or drifted
-	// key is repaired within one reconcile interval.
-	ReconcileInterval time.Duration `yaml:"reconcileInterval"`
-	// BatchSize caps the budgets processed per sweep or reconcile pass;
-	// the next pass picks up whatever is left.
+	// BatchSize caps the budgets processed per sweep pass; the next pass
+	// picks up whatever is left.
 	BatchSize int `yaml:"batchSize"`
+}
+
+func (c RenewalConfig) RenewalInterval() time.Duration {
+	if c.Interval <= 0 {
+		return 30 * time.Second
+	}
+	return c.Interval
+}
+
+func (c RenewalConfig) RenewalBatchSize() int {
+	if c.BatchSize <= 0 {
+		return 100
+	}
+	return c.BatchSize
+}
+
+// ReconcileConfig configures the periodic self-heal that rebuilds balances
+// and flags in Redis from the usage ledger. Zero values fall back to
+// defaults (10m interval, 100 budgets per pass).
+type ReconcileConfig struct {
+	// Interval is the cadence of the reconcile loop. It bounds how long
+	// drift between the ledger and the Redis counters (or a Redis data
+	// loss) can persist: startup reconcile aside, a lost or drifted key
+	// is repaired within one reconcile interval.
+	Interval time.Duration `yaml:"interval"`
+	// BatchSize caps the budgets processed per reconcile pass; the next
+	// pass picks up whatever is left.
+	BatchSize int `yaml:"batchSize"`
+}
+
+func (c ReconcileConfig) ReconcileInterval() time.Duration {
+	if c.Interval <= 0 {
+		return 10 * time.Minute
+	}
+	return c.Interval
+}
+
+func (c ReconcileConfig) ReconcileBatchSize() int {
+	if c.BatchSize <= 0 {
+		return 100
+	}
+	return c.BatchSize
+}
+
+func (c *Config) IsCollectUserIdentity() bool {
+	return c.CollectUserIdentity == nil || *c.CollectUserIdentity
 }
 
 func Load(dir string) (*Config, error) {

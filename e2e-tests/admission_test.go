@@ -384,13 +384,13 @@ func TestAdmission_FoldPartialExhaustion(t *testing.T) {
 }
 
 func TestAdmission_ExactLimitBoundary(t *testing.T) {
-	// A charge that lands the balance exactly on zero is still allowed;
-	// only a negative balance flips the flag.
+	// A charge that lands the balance exactly on zero flips the flag to
+	// deny — a zero balance is not positive, so it is treated as exhausted.
 	at := newAdmissionTest(t, "admission-boundary", budgetSpec{limit: 300})
 
 	at.ingest(t, "evt-bnd-001", 100) // cost 300 → balance exactly 0
 	at.expectBalance(t, 0, 0)
-	at.expectFlag(t, "allow")
+	at.expectFlag(t, "deny")
 
 	at.ingest(t, "evt-bnd-002", 1) // cost 3 → balance -3
 	at.expectBalance(t, 0, -3)
